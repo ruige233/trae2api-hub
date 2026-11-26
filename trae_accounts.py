@@ -1725,6 +1725,15 @@ class Account(object):
             credits = int(checkin.get("credits") or 0)
         except (TypeError, ValueError):
             credits = 0
+        # issue #142：extra["checkin"] 是「最后一次签到」的快照，跨天不会自动清零。
+        # 徽标要的是「今天签没签」，必须拿 checkin.at 的日期和本地今天比一次，
+        # 否则隔天依旧显示「今日已签到」。老数据没有 at 时只能沿用 checked_in。
+        last_checkin_date = str(checkin.get("at") or "")[:10]
+        if checkin.get("checked_in"):
+            checked_in_today = (last_checkin_date == time.strftime("%Y-%m-%d")
+                                 if last_checkin_date else True)
+        else:
+            checked_in_today = False
         pack_views = credit_pack_views(ent)
         upcoming = sorted([p for p in pack_views if p["expire_ts"] and not p["expired"]],
                           key=lambda p: p["expire_ts"])
@@ -1733,6 +1742,8 @@ class Account(object):
             "checkin": credits,
             "checkin_at": checkin.get("at") or "",
             "checked_in": bool(checkin.get("checked_in")),
+            "checked_in_today": checked_in_today,
+            "last_checkin_date": last_checkin_date,
             "plan": credit_plan_name(pack_views, str(pack.get("display_desc") or "")),
             "remain": remain,
             "limit": limit,

@@ -562,6 +562,12 @@ STATIC_ASSETS = {
     "/dashboard-v3.css": ("dashboard-v3.css", "text/css; charset=utf-8"),
     "/dashboard-charts.js": ("dashboard-charts.js", "application/javascript; charset=utf-8"),
     "/dashboard-v3.js": ("dashboard-v3.js", "application/javascript; charset=utf-8"),
+    # 标签页图标：取自 Trae 官方桌面端 App 图标（/Applications/Trae CN.app 的
+    # Trae CN.icns），不是自绘。.ico 给老浏览器与 /favicon.ico 直连兜底，
+    # .png 给 <link rel="icon">，apple-touch-icon 给 iOS 添加到主屏。
+    "/favicon.ico": ("favicon.ico", "image/x-icon"),
+    "/favicon.png": ("favicon.png", "image/png"),
+    "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
 }
 DASHBOARD_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "dashboard.html")
@@ -1579,10 +1585,19 @@ def account_credit_view(account):
         checkin_credits = int(checkin.get("credits") or 0)
     except (TypeError, ValueError):
         checkin_credits = 0
+    # issue #142：与 trae_accounts._credit_view 保持一致，跨天要按日期判定。
+    last_checkin_date = str(checkin.get("at") or "")[:10]
+    if checkin.get("checked_in"):
+        checked_in_today = (last_checkin_date == time.strftime("%Y-%m-%d")
+                             if last_checkin_date else True)
+    else:
+        checked_in_today = False
     return {
         "checkin": checkin_credits,
         "checkin_at": checkin.get("at") or "",
         "checked_in": bool(checkin.get("checked_in")),
+        "checked_in_today": checked_in_today,
+        "last_checkin_date": last_checkin_date,
         "plan": plan,
         "remain": remain,
         "limit": limit,
@@ -9611,6 +9626,10 @@ class Handler(BaseHTTPRequestHandler):
         return (self.headers.get("X-Panel-Token") or "").strip()
 
     def _panel_ok(self):
+        # 面板鉴权总开关：panel_auth_disabled=true 时看板完全免登录
+        # （与 /v1 的 auth_disabled 同风格）。只该在 loopback 监听下使用。
+        if trae_settings.panel_auth_disabled(ACCOUNTS_DIR):
+            return True
         return PANEL.valid(self._panel_token())
 
     def _client_is_loopback(self):
@@ -9943,7 +9962,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/panel/status":
             # 不带 token 也要回答：看板需要先知道是否显示登录页。
             info = {
-                "panel_password_required": True,
+                "panel_password_required":
+                    not trae_settings.panel_auth_disabled(ACCOUNTS_DIR),
                 "panel_password_is_default":
                     trae_settings.panel_password_is_default(ACCOUNTS_DIR),
                 "authenticated": self._panel_ok(),

@@ -4,6 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Trae 网关看板</title>
+<!-- 图标取自 Trae 官方桌面端 App 图标（Trae CN.icns），由 trae_proxy.py 的 STATIC_ASSETS 提供 -->
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
 :root{
   --bg:#f8fafc; --panel:#ffffff; --panel2:#f1f5f9; --panel3:#e2e8f0;
@@ -7322,11 +7326,14 @@ function teamBadge(a){
     + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M5 21V7l7-4 7 4v14"/><path d="M9 21v-6h6v6"/></svg>'
     + '企业' + (a.orgLabel ? (" · " + esc(a.orgLabel)) : "") + '</span>';
 }
-// 今日是否已签到（服务端 public() 的 checkedInToday / lastCheckinDate）
+// 今日是否已签到（服务端 public() 的 credits.checked_in_today / last_checkin_date，
+// 由 extra["checkin"].at 的日期与本地今天比对得出——issue #142 之前这里恒为假，
+// 账号行永远显示「今日未签到」，点按钮却回「今日已签到」。）
 function checkinBadge(a){
-  if(a && a.checkedInToday){
-    return '<span class="ck-badge done" title="今日已签到'
-      + (a.lastCheckinDate ? ("（" + esc(a.lastCheckinDate) + "）") : "") + '">'
+  const ck = (a && a.credits) || {};
+  if(ck.checked_in_today){
+    const when = ck.last_checkin_date ? ("（" + esc(ck.last_checkin_date) + "）") : "";
+    return '<span class="ck-badge done" title="今日已签到' + when + '">'
       + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>'
       + '今日已签到</span>';
   }
@@ -7376,7 +7383,7 @@ function creditPackLines(a){
   const c = (a && a.credits && typeof a.credits === 'object') ? a.credits : {};
   const packs = Array.isArray(c.packs) ? c.packs : [];
   if(!packs.length) return '';
-  const rows = packs.map(function(p){
+  const packRow = function(p){
     const isPerm = (p.kind !== 'credits') || p.limit == null;
     // 权限包没有积分额度，但带能力开关与并发上限 —— 显示这些，别只写「权限包」。
     const permBits = [];
@@ -7407,13 +7414,35 @@ function creditPackLines(a){
       + strike + 'white-space:nowrap">'
       + mark + esc(p.name) + ' ' + amt + ' · ' + esc(String(p.expire_at || '?').slice(5))
       + (days ? '（' + days + '）' : '') + tail + '</div>';
-  }).join('');
+  };
+  // 用户 2026-11-26 要求：默认只显示未过期的权益包，其余折叠。
+  // 签到奖励每天发一包，历史包多数「已用完但还没到期」，只按 expired 过滤几乎不减行数，
+  // 所以默认隐藏「已用完或已过期」的包，并可一键展开全部。
+  const isLive = function(p){ return !p.expired && !p.exhausted; };
+  const live = packs.filter(isLive);
+  const rest = packs.filter(function(p){ return !isLive(p); });
+  let body = live.length
+    ? live.map(packRow).join('')
+    : '<div class="mono" style="font-size:10px;color:var(--dim)">暂无可用权益包</div>';
+  if(rest.length){
+    body += '<div class="pack-rest" style="display:none">' + rest.map(packRow).join('') + '</div>'
+      + '<a class="pack-toggle" href="javascript:void 0" data-more-label="展开其余 ' + rest.length
+      + ' 个（已用完/已过期）" onclick="togglePackRest(this)" style="display:inline-block;margin-top:2px;font-size:10px;color:#38bdf8;text-decoration:none;cursor:pointer">展开其余 '
+      + rest.length + ' 个（已用完/已过期）</a>';
+  }
   const warn = Number(c.packs_expiring) > 0
     ? '<div class="mono" style="font-size:10px;color:var(--bad);margin-top:2px">⏰ '
       + c.packs_expiring + ' 个权益包 7 天内到期</div>'
     : '';
   return '<div style="margin-top:4px;padding-top:3px;border-top:1px dashed rgba(255,255,255,.10)">'
-    + rows + warn + '</div>';
+    + body + warn + '</div>';
+}
+function togglePackRest(el){
+  const box = el.previousElementSibling;
+  if(!box) return;
+  const open = box.style.display === 'none';
+  box.style.display = open ? '' : 'none';
+  el.textContent = open ? '收起' : (el.getAttribute('data-more-label') || '展开');
 }
 function accountRow(a){
   const realmBadge = a.realm === 'cn'

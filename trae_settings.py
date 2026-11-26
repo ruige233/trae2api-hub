@@ -318,6 +318,22 @@ def set_auth_disabled(accounts_dir, disabled):
         save(accounts_dir, data)
 
 
+def panel_auth_disabled(accounts_dir):
+    """True when the operator turned panel-login checking off entirely.
+
+    面板只监听 127.0.0.1 的时候才有意义：关掉后任何本机进程都能读写
+    账号与配置。设置键与 auth_disabled 同风格，bool 存储。
+    """
+    return load(accounts_dir).get("panel_auth_disabled") is True
+
+
+def set_panel_auth_disabled(accounts_dir, disabled):
+    with _lock:
+        data = load(accounts_dir)
+        data["panel_auth_disabled"] = bool(disabled)
+        save(accounts_dir, data)
+
+
 # --------------------------------------------------------- auto degrade
 AUTO_DEGRADE_DEFAULTS = {
     "enabled": False,
