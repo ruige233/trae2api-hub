@@ -66,7 +66,13 @@ def roaming_dir():
     appdata = os.environ.get("APPDATA")
     if appdata:
         return appdata
-    return os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+    home = os.path.expanduser("~")
+    # macOS：VSCode 系客户端把 User/globalStorage 放在 Application Support 下
+    if sys.platform == "darwin":
+        mac = os.path.join(home, "Library", "Application Support")
+        if os.path.isdir(mac):
+            return mac
+    return os.path.join(home, "AppData", "Roaming")
 
 
 def state_db(realm):
@@ -103,7 +109,14 @@ def mask_key(key):
 # ---------------------------------------------------------------------------
 
 def read_model_list_map(db_path):
-    """返回 (groups_map, meta)。多行命中时选模型总数最多的一行。"""
+    """返回 (groups_map, meta)。
+
+    新版客户端会在同一 DB 里写两套键：旧的 "<uid>_AI.agent.model.model_list_map"
+    按 chat_v3/builder_v3 组织，新的 "<uid>:AI.agent.model.model_list_map" 按
+    agent 类型（solo_agent / solo_coder / ...）组织且不再有 chat_v3。目录快照
+    以 chat_v3 为 chat 面口径，所以**优先选含 chat_v3 的行**，同优先级再取模型
+    总数最多的一行。
+    """
     con = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
     try:
         rows = con.execute(
@@ -122,8 +135,10 @@ def read_model_list_map(db_path):
         if not isinstance(data, dict):
             continue
         total = sum(len(v) for v in data.values() if isinstance(v, list))
-        if best is None or total > best[0]:
-            best = (total, key, data)
+        has_chat = 1 if isinstance(data.get("chat_v3"), list) else 0
+        score = (has_chat, total)
+        if best is None or score > best[0]:
+            best = (score, key, data)
 
     if best is None:
         raise ValueError("state.vscdb 里没有可解析的 %s" % KEY_SUFFIX)
