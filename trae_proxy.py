@@ -110,15 +110,35 @@ SOLO_AGENT_MODELS = {
     "Doubao-Seed-2.1-Pro", "Doubao-Seed-2.1-Turbo", "Doubao-Seed-Evolving",
     "step-5-preview",
 } | set(SOLO_MODEL_ALIASES)
-# 上游 /api/agent/v3/llm_utils_chat 的 body.function 决定这批 key 是否被接受：
-# solo_work_lite 对下面三个 key 一律回 SSE `event:error {"code":4001,"message":
-# "We're sorry, the param is invalid..."}`（HTTP 200，所以要到解析帧时才炸成 502），
-# 换成 solo_agent 就能正常出流，且两者的 SSE 帧结构完全一致（output/token_usage/
-# done 事件集相同），下游解析代码无需改动。其余 key 两个 function 都能通，
-# 故按白名单分流而不是全量切换。矩阵实测见 2026-11-12 的 Seed-Code 502 排查。
-SOLO_AGENT_FUNCTION_MODELS = {
-    "Doubao-Seed-Code", "kimi-k2.8-preview", "qwen3.8-flash",
-}
+# 上游 /api/agent/v3/llm_utils_chat 的 body.function 决定这批 key 是否被接受。
+# 两组的模型集合不通用：
+#   · solo_work_remote  18 个
+#   · solo_agent_remote 20 个（多出 Doubao-Seed-Code / qwen3.8-flash）
+# 把只在 agent 组的 key 发给 solo_work_lite，上游不会回 "model not found"，
+# 而是回 SSE `event:error {"code":4001,"message":"We're sorry, the param is
+# invalid..."}`（HTTP 200，要到解析帧时才炸），很容易被误判成 max_tokens /
+# messages 的问题。清单来源（与官方客户端 model.listModels 一致）：
+#   GET /api/remote/v1/models?functions=solo_agent_remote,solo_work_remote,solo_design_remote
+# 参见上游 v1.7.x 的同名注释与 2026-11-12 Seed-Code 502 排查。
+SOLO_AGENT_ONLY = {"Doubao-Seed-Code", "qwen3.8-flash"}
+
+
+def _solo_agent_only_key(model):
+    """Resolve only agent-only CN models, including their aliases and -solo form."""
+    name = str(model or "").strip().removesuffix("-solo")
+    if not name or "/" in name:
+        return None  # 不要通过目录尾部匹配去认领别的 provider 的命名空间
+    key = SOLO_MODEL_ALIASES.get(name, name)
+    if key not in SOLO_AGENT_ONLY:
+        key = trae_catalog.resolve_upstream_key(name, realm="cn")
+    return key if key in SOLO_AGENT_ONLY else None
+
+
+def solo_function_for(model):
+    """Select the SOLO function for a canonical upstream model key."""
+    return "solo_agent_remote" if model in SOLO_AGENT_ONLY else "solo_work_lite"
+
+
 CURRENT_REALM = os.environ.get("TRAE_PROXY_DEFAULT_REALM", "cn")
 
 
@@ -6216,17 +6236,15 @@ def _solo_request(account, payload, timeout=180):
         "Request-Traffic-Type": "prod",
     }
     model = str(payload.get("model") or "deepseek-v4.1-flash").strip()
-    model = SOLO_MODEL_ALIASES.get(model, model)
-    if model.endswith("-solo"):
-        model = model[:-5]
+    model = (_solo_agent_only_key(model)
+             or SOLO_MODEL_ALIASES.get(model, model).removesuffix("-solo"))
     messages = _solo_messages(payload)
     if not messages:
         raise RuntimeError("messages must not be empty")
     body = {
         "messages": messages,
-        # 见 SOLO_AGENT_FUNCTION_MODELS 注释：这三个 key 只认 solo_agent。
-        "function": ("solo_agent" if model in SOLO_AGENT_FUNCTION_MODELS
-                     else "solo_work_lite"),
+        # 见 SOLO_AGENT_ONLY 注释：agent-only 的 key 只认 solo_agent_remote。
+        "function": solo_function_for(model),
         "stream": True,
         "config_name": model,
         "model": model,
