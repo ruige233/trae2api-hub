@@ -433,6 +433,62 @@ def test_protocol():
             check("error 帧 code 透传（4015）", False, exc)
 
     # ---- 刷新 / 其它接口存在性 ----
+    remote_models = getattr(client, "fetch_remote_models", None)
+    if callable(remote_models):
+        payload = {
+            "code": 0,
+            "data": {"list": [
+                {"function": "chat_v3", "models": [
+                    {"name": "glm-5.4", "display_name": "GLM-5.4"},
+                    {"name": "glm-5.4", "display_name": "GLM-5.4"},
+                ]},
+                {"function": "builder", "models": [
+                    {"name": "glm-5.4", "display_name": "GLM-5.4"},
+                    {"name": "qwen-3.7-plus", "display_name": "Qwen3.7-Plus"},
+                ]},
+            ]},
+        }
+
+        class _FakeModelResp(object):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                return json.dumps(payload).encode("utf-8")
+
+        seen = {}
+        old_open = client._open_catalog
+
+        def _fake_open(req, timeout, proxy=None):
+            seen["url"] = getattr(req, "full_url", "")
+            return _FakeModelResp()
+
+        try:
+            client._open_catalog = _fake_open
+            rows = remote_models(dict(data, realm="cn"), "cn")
+        except Exception as exc:                  # noqa: BLE001
+            rows = None
+            check("实时模型目录可调用", False, exc)
+        finally:
+            client._open_catalog = old_open
+        if rows is not None:
+            url = seen.get("url") or ""
+            check("实时模型目录走 /api/remote/v1/models",
+                  "/api/remote/v1/models" in url, url)
+            check("实时模型目录带 functions 参数",
+                  "functions=" in url and "chat_v3" in url, url)
+            by_name = {r.get("name"): r for r in rows}
+            check("实时模型目录按 name 去重", len(rows) == 2, len(rows))
+            check("实时模型目录合并 function 分组",
+                  sorted(by_name.get("glm-5.4", {}).get("functions") or [])
+                  == ["builder", "chat_v3"],
+                  by_name.get("glm-5.4", {}).get("functions"))
+    else:
+        skip("实时模型目录可调用", "fetch_remote_models 未交付")
+
     refresh = getattr(client, "refresh_account", None)
     if callable(refresh):
         try:
@@ -444,7 +500,7 @@ def test_protocol():
               "源码里未见 ExchangeToken 端点")
     else:
         skip("refresh_account 走 ExchangeToken", "refresh_account 未交付")
-    missing = [n for n in ("fetch_model_list", "fetch_usage",
+    missing = [n for n in ("fetch_model_list", "fetch_remote_models", "fetch_usage",
                            "fetch_entitlement", "import_desktop_accounts")
                if not callable(getattr(client, n, None))]
     check("PROTOCOL §十 其余接口齐备", not missing, missing)
@@ -522,6 +578,30 @@ def test_secrets():
                           tok in json.dumps(to_dict(), ensure_ascii=False, default=str))
                 else:
                     skip("落盘结构保留凭证（刷新 / 回写需要）", "to_dict 未交付")
+
+    # ---- 签到徽标字段（issue #16）----
+    if acc is not None:
+        now = time.mktime((2026, 12, 5, 6, 0, 0, 0, 0, -1))
+        today = "2026-12-05"
+        yesterday = "2026-12-04"
+        acc.extra = {"checkin": {"checked_in": True,
+                                 "at": today + " 05:00:00"}}
+        pub_today = acc.public(now=now)
+        check("public() checkedInToday 认当天签到",
+              pub_today.get("checkedInToday") is True,
+              pub_today.get("checkedInToday"))
+        check("public() lastCheckinDate 带当天日期",
+              pub_today.get("lastCheckinDate") == today,
+              pub_today.get("lastCheckinDate"))
+        acc.extra = {"checkin": {"checked_in": True,
+                                 "at": yesterday + " 08:00:00"}}
+        pub_old = acc.public(now=now)
+        check("public() 跨天不伪装今日已签到",
+              pub_old.get("checkedInToday") is False,
+              pub_old.get("checkedInToday"))
+        check("public() 跨天仍保留上次签到日期",
+              pub_old.get("lastCheckinDate") == yesterday,
+              pub_old.get("lastCheckinDate"))
 
     # ---- 账号池列表视图 ----
     pool_cls = getattr(acc_mod, "AccountPool", None)
@@ -826,6 +906,49 @@ def test_routing():
               row_match({"realm": "intl"}, "all") is True)
     else:
         skip("行过滤", "row_matches_realm 未交付")
+
+    entry_fn = getattr(proxy, "model_entry", None)
+    if callable(entry_fn):
+        class _ReadyPool(object):
+            def count_ready(self, realm=None, model=None):
+                return 1
+
+        old_pool = getattr(proxy, "POOL", None)
+        proxy.POOL = _ReadyPool()
+        try:
+            ok_entry = entry_fn("glm-5.3", {"available": True, "dynamic": True},
+                                realm="cn")
+            new_entry = entry_fn("glm-5.4", {"available": True, "dynamic": True,
+                                             "catalog_only": True}, realm="cn")
+            gone_entry = entry_fn("glm-5.2", {"available": False, "dynamic": False},
+                                  realm="cn")
+        finally:
+            proxy.POOL = old_pool
+        check("model_entry: CN 已接入模型可用",
+              ok_entry.get("available") is True, ok_entry.get("available"))
+        check("model_entry: CN 实时目录新模型标 catalog_only",
+              new_entry.get("available") is False
+              and new_entry.get("catalog_only") is True,
+              (new_entry.get("available"), new_entry.get("access")))
+        check("model_entry: 实时目录已下线的模型不可用",
+              gone_entry.get("available") is False,
+              gone_entry.get("available"))
+    else:
+        skip("model_entry 可用性口径", "model_entry 未交付")
+
+    filter_fn = getattr(proxy, "filter_visible_models", None)
+    if callable(filter_fn):
+        rows = [{"id": "ok", "available": True},
+                {"id": "blocked", "available": False},
+                {"id": "unknown", "available": None}]
+        default_ids = [m.get("id") for m in filter_fn(rows)]
+        full_ids = [m.get("id") for m in filter_fn(rows, True)]
+        check("默认 /v1/models 隐藏 available=False",
+              default_ids == ["ok", "unknown"], default_ids)
+        check("include_unavailable=1 保留全部",
+              full_ids == ["ok", "blocked", "unknown"], full_ids)
+    else:
+        skip("/v1/models 可见性过滤", "filter_visible_models 未交付")
 
 
 # ===========================================================================
@@ -1543,7 +1666,7 @@ def test_deploy():
     low = docker.lower()
     check("Dockerfile EXPOSE 8791", "expose 8791" in low)
     check("Dockerfile 入口是 trae_proxy.py", "trae_proxy.py" in docker)
-    check("Dockerfile 未残留 qoder 字样", "qoder" not in low)
+    check("Dockerfile 未残留 Qoder 旧产品名", "qoder2api" not in low and "qoder-proxy" not in low)
     check("Dockerfile 不再依赖 _install_umid", "_install_umid" not in low)
     check("Dockerfile 有 HEALTHCHECK", "healthcheck" in low)
     lint = _lint_dockerfile(docker)
@@ -1597,7 +1720,14 @@ def test_deploy():
     check("README 含端口 8791", "8791" in readme)
     check("README 含 docker 部署段", "docker" in readme.lower())
     check("README 含 OpenAI 兼容用法", "/v1/chat/completions" in readme)
-    check("README 未残留 qoder", "qoder" not in readme.lower())
+    # README 现在合法地提到 Qoder（它是可选的第三上游通道，见「Qoder CN 中转」一节）。
+    # 这条断言原本防的是「从 Qoder 改名到 Trae 后残留旧产品名」，所以要守的是
+    # **旧名称形态**而不是 qoder 这个词本身：`qoder2api` / `qoder-proxy` 这类
+    # 说明还在把自己当 Qoder 网关。其余部署文件仍然整体禁止 qoder 字样。
+    check("README 未残留 Qoder 旧产品名",
+          "qoder2api" not in readme.lower()
+          and "qoder-proxy" not in readme.lower()
+          and "qoder 网关" not in readme.lower())
 
     ignores = texts[".dockerignore"]
     for pat in ("accounts/", "usage/", ".team/", ".recon/"):

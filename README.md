@@ -46,10 +46,12 @@
 - 🌐 **国际版**：`core-normal.traeapi.us`，直接 HTTP，不依赖桌面版
 - 🇨🇳 **国内版**：`api.trae.com.cn`，沿用成熟链路
 - 🔁 **自动换区**：按模型归属自动路由，显式 `?realm=` / `X-Realm` 永远优先
-- 🧠 **模型目录**：国内 25 个 / 国际 10 个（以当前目录快照为准），保留官方展示名、上下文、最大输出、思考档位
+- 🧠 **模型目录**：`/v1/models` 使用同区快照和本网关可用性，保持客户端模型 ID 稳定。面板会话可通过 `/models/available` 查看账号实时目录；异常时回落同区快照，目录独有模型仅供诊断。
 - 🔒 **升级模型标记**：Claude Opus/Sonnet、GPT-6/GPT-5.5 等返回 `upgrade_required=true`，不会伪装成“风控”
 
 ### 账号与稳定性
+
+**支持范围：国内版/国际版个人账号。Trae Enterprise/SaaS 尚未接入**，不是选择 `intl` 即可使用的同一协议；显式企业登录态会在导入、刷新和请求前报 `unsupported_enterprise_account`，不回退个人版主机。详见 [企业版支持说明](docs/ENTERPRISE.md)。
 
 - **浏览器 OAuth 登录**：在「添加账号」选择国内版/国际版，打开官方授权页；支持本机自动回调、远程浏览器粘贴回调、取消与超时处理，详见 [OAuth 登录说明](docs/OAUTH.md)。
 - 多账号池、权重、启停、冷却、失败重试与自动轮换
@@ -178,6 +180,53 @@ print(resp.choices[0].message.content)
 curl "http://127.0.0.1:8791/v1/models?realm=intl"
 curl "http://127.0.0.1:8791/v1/models?realm=cn"
 `§
+
+---
+
+## 🔀 Qoder CN 中转（可选）
+
+除 Trae 双区外，网关还可以把 **Qoder CN** 当作第三个上游，与 Trae 并列共用
+`/v1/chat/completions`。配置完整凭据后才可用；未配置时不读取桌面登录态、不访问 Qoder 上游。当前仅支持 Chat Completions，不支持 Qoder 的 Responses / Anthropic Messages。
+
+### 模型命名
+
+Qoder 的模型 id 一律带 `qoder/` 前缀。两家都有 GLM-5.3 / Kimi-K3，裸名会选到错的那一家：
+
+| id | 模型 | id | 模型 |
+|---|---|---|---|
+| `qoder/auto` | Auto | `qoder/gmodel` | GLM-5.3 |
+| `qoder/qmodel_latest` | Qwen4-Max-Preview | `qoder/gfmodel` | GLM-5.3-Flash |
+| `qoder/qmodel_38max` | Qwen3.8-Max | `qoder/kmodel_latest` | Kimi-K3.1-Pro |
+| `qoder/qfmodel` | Qwen3.8-Flash | `qoder/kmodel` | Kimi-K2.8-Preview |
+| `qoder/dmodel` | DeepSeek-V4-Pro | `qoder/jmodel` | Step-5-Preview |
+| `qoder/dfmodel` | DeepSeek-Flash | `qoder/mmodel` | MiniMax-M3.1-Flash |
+
+**仅接受 `qoder/<key>`**。裸 key / 显示名不选择 Qoder，避免抢占 Trae 路由；以上为示例，实际可用模型以配置账号的 `/v1/models` 目录为准。Qoder 归属 CN：绑定国际出口的 Key 不可调用；既有模型白名单、封禁、日配额与本地上下文预算同样生效。`tool_choice` 仅支持省略或 `auto`，其他取值明确报错。
+
+```bash
+curl http://127.0.0.1:8791/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qoder/gmodel","messages":[{"role":"user","content":"hi"}],"stream":false}'
+```
+
+### 凭据
+
+推荐通过以下三个**必填**环境变量配置；任一认证变量存在即使用 env 模式，缺项明确失败，不从个人文件补齐。核心网络协议只用标准库。Windows 桌面导入默认关闭，须显式设置 `QODER_DESKTOP_IMPORT=1`；此可选路径使用 DPAPI，并额外需要 `pycryptodome`（`python -m pip install pycryptodome`），不包含在默认镜像中。
+
+| 变量 | 用途 |
+|---|---|
+| `QODER_CN_TOKEN` | `dt-` 开头的访问令牌（给了就不读桌面端） |
+| `QODER_CN_UID` | 账号 uid |
+| `QODER_CN_MACHINE_ID` | 必填机器标识；env 模式不回退个人缓存 |
+| `QODER_DESKTOP_IMPORT` | `1` 显式开启 Windows 桌面只读导入；默认关闭 |
+| `QODER_CN_DATA_DIR` | 覆盖桌面端数据目录 |
+| `QODER_DISABLE` | 设为 `1` 整体关闭 Qoder 通道 |
+
+自检：`python trae_qoder.py`（打印凭据、模型列表，并跑一次对话）。
+
+> 思考型模型（如 `qoder/kmodel_latest`）会先吐大量 `reasoning_content`，
+> `max_tokens` 给小了会只拿到思考、`content` 为空。正文在 `message.content`，
+> 思考过程在 `message.reasoning_content`。
 
 ---
 
@@ -384,7 +433,8 @@ python _diag_gateway.py --chat
 CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
 
     POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat
-    function = solo_work_lite
+    function = solo_agent_remote  # Seed-Code (Doubao-Seed-Code), Qwen3.8-Flash (qwen3.8-flash)
+    function = solo_work_lite     # 其余已接入的 SOLO 模型
 
 这条通道只需要：
 
@@ -397,7 +447,23 @@ CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
 ### 已接入
 
     /v1/chat/completions  -> 自动识别 20 个 SOLO 模型
+    /v1/responses         -> 同一批国内版模型，支持 JSON 回复和流式 SSE
     /v1/agent/chat        -> 显式 Agent 入口
+
+三个入口均支持上述两个 Agent 专有模型的目录别名，也接受这些名称加 `-solo` 后缀。
+
+Codex 的自定义提供商可将 `base_url` 指向网关的 `/v1`，使用 `wire_api = "responses"` 和 `supports_websockets = false`。流式请求会逐段返回正文。函数工具和自由格式工具由客户端执行，工具结果使用同一个 `call_id` 回传。多轮请求需要把历史放在 `input` 中。
+
+支持视觉的 SOLO 模型可在 `user` 消息中接收 `image_url`，其中 `image_url.url`
+必须是 `data:image/png;base64,...` 等内联图片（PNG、JPEG、WebP 或 GIF）。
+默认按 Base64 解码后的字节数计限：单图 5 MiB、整次请求 10 MiB（含历史消息中的图片）。图片过大时可以在发送端压缩或移除旧图；自管网关也可以在启动前通过环境变量调整：
+
+```dotenv
+TRAE_SOLO_MAX_IMAGE_BYTES=10485760
+TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES=25165824
+```
+
+上例分别设为 10 MiB 和 24 MiB。两个配置均须为正整数字节数，单图上限不能大于请求合计上限。使用本仓库 Compose 时，可把配置写入同目录的 `.env`，然后执行 `docker compose up -d --build trae2api-hub`。自定义 Compose 文件需在服务的 `environment` 中显式传入配置。JSON 请求体另受 `TRAE_MAX_PAYLOAD_BYTES` 限制（默认 50 MiB，按编码后大小，Base64 约增加三分之一）；提高网关上限不会改变上游模型的图片限制。SOLO 不接收远程图片 URL；这些请求会返回 400，而非静默丢图。
 
 示例：
 

@@ -30,11 +30,14 @@ trae_client 存在时优先使用它（协议客户端），缺失时回落到�
     python trae_proxy.py --api-key sk-local  # require a bearer token
 """
 import argparse
+import base64
 import hashlib
+import http.client
 import shutil
 import tarfile
 import tempfile
 from collections import deque
+from functools import partial
 import re
 import json
 import os
@@ -56,6 +59,7 @@ import trae_accounts
 import trae_agents
 import trae_anthropic
 import trae_catalog
+import trae_qoder
 import trae_fingerprint
 import trae_probe
 import trae_settings
@@ -84,7 +88,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.6.0"
+VERSION = "1.9.0"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -110,16 +114,16 @@ SOLO_AGENT_MODELS = {
     "Doubao-Seed-2.1-Pro", "Doubao-Seed-2.1-Turbo", "Doubao-Seed-Evolving",
     "step-5-preview",
 } | set(SOLO_MODEL_ALIASES)
-# 上游 /api/agent/v3/llm_utils_chat 的 body.function 决定这批 key 是否被接受。
-# 两组的模型集合不通用：
+
+# 上游 llm_utils_chat 按 function 分组，两组的模型集合不通用：
 #   · solo_work_remote  18 个
 #   · solo_agent_remote 20 个（多出 Doubao-Seed-Code / qwen3.8-flash）
-# 把只在 agent 组的 key 发给 solo_work_lite，上游不会回 "model not found"，
-# 而是回 SSE `event:error {"code":4001,"message":"We're sorry, the param is
-# invalid..."}`（HTTP 200，要到解析帧时才炸），很容易被误判成 max_tokens /
-# messages 的问题。清单来源（与官方客户端 model.listModels 一致）：
+# 把只在 agent 组的模型发给 solo_work_lite，上游不会回 "model not found"，
+# 而是回 4001 "the param is invalid"，很容易被误判成 max_tokens / messages 的问题。
+# 清单来源：
 #   GET /api/remote/v1/models?functions=solo_agent_remote,solo_work_remote,solo_design_remote
-# 参见上游 v1.7.x 的同名注释与 2026-11-12 Seed-Code 502 排查。
+# 实测（2026-11-20）：Seed-Code 在 solo_agent_lite / solo_agent_remote 都能跑，
+# qwen3.8-flash 只有 solo_agent_remote 能跑，所以统一用 remote。
 SOLO_AGENT_ONLY = {"Doubao-Seed-Code", "qwen3.8-flash"}
 
 
@@ -127,11 +131,19 @@ def _solo_agent_only_key(model):
     """Resolve only agent-only CN models, including their aliases and -solo form."""
     name = str(model or "").strip().removesuffix("-solo")
     if not name or "/" in name:
-        return None  # 不要通过目录尾部匹配去认领别的 provider 的命名空间
+        return None  # Do not claim another provider's namespace via catalog tail matching.
     key = SOLO_MODEL_ALIASES.get(name, name)
     if key not in SOLO_AGENT_ONLY:
         key = trae_catalog.resolve_upstream_key(name, realm="cn")
     return key if key in SOLO_AGENT_ONLY else None
+
+
+def _routed_solo_key(model):
+    """Return the CN SOLO key for model names dispatched by the Chat endpoint."""
+    name = str(model or "")
+    if name in SOLO_AGENT_MODELS:
+        return SOLO_MODEL_ALIASES.get(name, name)
+    return _solo_agent_only_key(name)
 
 
 def solo_function_for(model):
@@ -389,6 +401,8 @@ def exclusive_realm(model_id):
     if not model_id:
         return ""
     m = str(model_id).lower()
+    if m.startswith("qoder/"):
+        return "cn"
     resolved = trae_catalog.resolve_upstream_key(model_id).lower()
     for cand in (resolved, m):
         if cand in INTL_EXCLUSIVE or cand.startswith(INTL_EXCLUSIVE_PREFIXES):
@@ -424,8 +438,10 @@ def install_console_close_handler():
         def _handler(event):
             if event in (CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT):
                 try:
-                    sys.stdout.flush()
-                except Exception:
+                    reason = {CTRL_CLOSE_EVENT: "console close", CTRL_LOGOFF_EVENT: "logoff",
+                              CTRL_SHUTDOWN_EVENT: "system shutdown"}[event]
+                    os.write(2, ("[trae2api] Windows stop signal: " + reason + "\n").encode("ascii"))
+                except OSError:
                     pass
                 os._exit(0)
             return False
@@ -452,6 +468,48 @@ def port_owner_hint(port):
         ["ss -ltnp | grep :%d" % port,
          "lsof -iTCP:%d -sTCP:LISTEN" % port]
     return cmds
+
+
+GATEWAY_SERVICE = "trae2api-hub"
+
+
+def gateway_health_state(payload):
+    """Classify a /health JSON body: only this gateway is "self".
+
+    Other local proxies (wb-proxy, mimo-api-proxy, ...) also answer /health
+    with an accounts counter, so presence of that field must not be treated
+    as proof that this gateway is already running.
+    """
+    if not isinstance(payload, dict):
+        return "foreign"
+    if payload.get("service") != GATEWAY_SERVICE:
+        return "foreign"
+    if type(payload.get("accounts")) is not int:
+        return "foreign"
+    return "self"
+
+
+def probe_existing_gateway(host, port, timeout=2):
+    """Return (state, payload) for the port: self, foreign or absent.
+
+    Any HTTP response (even an error from another proxy) means the port is
+    occupied; only a refused or timed-out connection leaves it to bind().
+    """
+    probe_host = "127.0.0.1" if not host or host == "0.0.0.0" else host
+    try:
+        with urllib.request.urlopen(
+                "http://%s:%d/health" % (probe_host, port), timeout=timeout) as probe:
+            raw = probe.read(64 * 1024)
+            server = probe.headers.get("Server") or ""
+            payload = json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        return "foreign", {"service": "HTTP %s" % exc.code}
+    except (urllib.error.URLError, OSError, ValueError):
+        return "absent", None
+    state = gateway_health_state(payload)
+    if state == "foreign" and isinstance(payload, dict) and not payload.get("service"):
+        payload = dict(payload, service=server or "an unknown HTTP service")
+    return state, payload
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +579,28 @@ class UpstreamStatus(Exception):
         self.detail = str(detail or "")
 
 
+class TerminalProviderError(UpstreamStatus):
+    """Upstream business refusal: do not reopen the current request."""
+
+
+class ProviderQuota(TerminalProviderError):
+    provider_code = 4008
+
+    def __init__(self):
+        super().__init__(429, "Trae 4008: upstream quota exhausted; wait for quota to reset.")
+
+
+class ProviderRisk(TerminalProviderError):
+    """Terminal Trae refusal with its original business code, not an auth failure."""
+
+    def __init__(self, provider_code):
+        self.provider_code = provider_code
+        status, _ = TRAE_ERROR_MAP[provider_code]
+        super(ProviderRisk, self).__init__(
+            status, "Trae %d: upstream refused the request; the gateway stopped. "
+            "Do not retry immediately." % provider_code)
+
+
 # CORS is only needed by browser-based chat clients that call the OpenAI-style
 # API from another origin. Management routes serve the dashboard (same-origin)
 # and get no ACAO header - that keeps a stray LAN page from reading them.
@@ -556,7 +636,6 @@ def _prune_login_attempts(now=None, window=60):
             del _login_attempts[ip]
 
 
-_models_cache = {"intl": {"at": 0.0, "data": None}, "cn": {"at": 0.0, "data": None}}
 
 # Usage accounting: every upstream response carries a usage block, and the
 # proxy also records one JSONL line per request.
@@ -876,7 +955,7 @@ def pool_account(pool, uid):
 def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
                  gen_ms=None, fp=None, account=None, effort=None,
                  effort_requested=None, key_id=None, realm_reason=None,
-                 request_id=None):
+                 request_id=None, provider=None, realm=None):
     """Accumulate stats, append a JSONL row, and persist the summary.
 
     P1-3（推理档位审计 + key 归属）：后三个参数都是**可选**的，旧调用路径不传
@@ -966,6 +1045,10 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
         row["realm"] = getattr(acc, "realm", None) or CURRENT_REALM
     except Exception:
         row["realm"] = CURRENT_REALM
+    if provider:
+        row["provider"] = str(provider)
+    if realm in ("cn", "intl"):
+        row["realm"] = realm
     # 缺失行 fields 可能为空 dict：一律 .get，避免 KeyError 把记账打断。
     _completion = fields.get("completion_tokens", 0) or 0
     _prompt = fields.get("prompt_tokens", 0) or 0
@@ -1056,7 +1139,7 @@ def _persist_usage(row, summary, fail_label):
 
 def record_error(model, status, message, elapsed_ms=None, stream=None,
                  account=None, key_id=None, fp=None, request_id=None,
-                 **kwargs):
+                 provider=None, realm=None, **kwargs):
     """Count a failed request and append it to the log so errors are visible.
 
     可选字段与 record_usage 对齐（stream / account / key_id / fp /
@@ -1087,6 +1170,10 @@ def record_error(model, status, message, elapsed_ms=None, stream=None,
         row["request_id"] = str(request_id)[:200]
     if fp:
         row.update(fp)
+    if provider:
+        row["provider"] = str(provider)
+    if realm in ("cn", "intl"):
+        row["realm"] = realm
     with _lock:
         _usage["errors"] += 1
         if elapsed_ms is not None:
@@ -1600,7 +1687,7 @@ def account_credit_view(account):
     upcoming = sorted([p for p in pack_views if p["expire_ts"] and not p["expired"]],
                       key=lambda p: p["expire_ts"])
     next_pack = upcoming[0] if upcoming else None
-    checkin = (getattr(account, "extra", {}) or {}).get("checkin") or {}
+    checkin = trae_accounts._checkin_cache(account)
     try:
         checkin_credits = int(checkin.get("credits") or 0)
     except (TypeError, ValueError):
@@ -1614,8 +1701,8 @@ def account_credit_view(account):
         checked_in_today = False
     return {
         "checkin": checkin_credits,
-        "checkin_at": checkin.get("at") or "",
-        "checked_in": bool(checkin.get("checked_in")),
+        "checkin_at": checkin.get("at") or checkin.get("checkin_at") or "",
+        "checked_in": checkin.get("checked_in") is True,
         "checked_in_today": checked_in_today,
         "last_checkin_date": last_checkin_date,
         "plan": plan,
@@ -1662,18 +1749,11 @@ def account_fetch_credits(account):
             fn = getattr(client, "checkin_status", None)
             if callable(fn):
                 try:
+                    observed_at = time.time()
                     st = fn(account, realm="cn")
                     if isinstance(st, dict) and st.get("credits") is not None:
-                        extra = getattr(account, "extra", None)
-                        if not isinstance(extra, dict):
-                            extra = {}
-                            account.extra = extra
-                        extra["checkin"] = {
-                            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                            "checked_in": bool(st.get("checked_in")),
-                            "credits": int(st.get("credits") or 0),
-                            "earned_credit": 0,
-                        }
+                        trae_accounts.update_checkin_cache(account, st, observed_at,
+                                                           persist=False)
                 except Exception as exc:
                     errors.append("checkin_status: %s" % str(exc)[:160])
     if isinstance(raw_usage, dict):
@@ -3029,137 +3109,120 @@ def read_local_models(realm=None):
     return out
 
 
-def fetch_models(realm=None, refresh=False):
-    r = trae_realm(realm or CURRENT_REALM)
-    with _lock:
-        c = _models_cache.get(r) or {"at": 0.0, "data": None}
-        if not refresh and c["data"] and time.time() - c["at"] < 300:
-            return c["data"]
-    # trae_catalog.available_models 是唯一目录装配入口：
-    #   - 动态 model_list 决定 available，快照全量保留并补元数据；
-    #   - INTL 无动态接口时快照全量 available=True；
-    #   - 上下文 / max_tokens / thinking 等字段由快照原样带出。
-    account = POOL.pick(realm=r) if POOL else None
-    entries = []
-    source = "snapshot"
+QODER_PREFIX = "qoder/"
+
+
+def qoder_enabled():
+    """Qoder 通道是否可用：凭据能读到才算。环境变量可强制关闭。"""
+    if os.environ.get("QODER_DISABLE") == "1":
+        return False
+    env_keys = ("QODER_CN_TOKEN", "QODER_CN_UID", "QODER_CN_MACHINE_ID")
+    if any(key in os.environ for key in env_keys):
+        if not all(str(os.environ.get(key) or "").strip() for key in env_keys):
+            return False
+    elif os.environ.get("QODER_DESKTOP_IMPORT") != "1":
+        return False
     try:
-        rows = trae_catalog.available_models(r, account=account,
-                                             refresh=bool(refresh))
-        entries = [(row.get("upstream_key") or row.get("key"), row)
-                   for row in rows
-                   if (row.get("upstream_key") or row.get("key"))]
-        source = "dynamic" if any(row.get("dynamic") for row in rows) else "snapshot"
-    except Exception as exc:
-        log("available_models failed (%s): %s" % (r, str(exc)[:160]),
+        return trae_qoder.credential_available()
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def qoder_model_entries():
+    """把 Qoder 的模型目录转成 /v1/models 的行。
+
+    名字统一加 `qoder/` 前缀：Qoder 与 Trae 都提供 GLM-5.3 / Kimi-K3 等同名
+    模型，裸名会让客户端选到错的那一家，且无法用 id 区分计费来源。
+    行里同时保留 `upstream_key`（Qoder 自己的 key）与 `provider`，便于排查。
+    """
+    if not qoder_enabled():
+        return []
+    try:
+        rows = trae_qoder.model_list()
+    except Exception as exc:                                   # noqa: BLE001
+        log("qoder model list unavailable (%s)" % type(exc).__name__,
             level="WARN", tag="models")
-        entries = []
-    if not entries:
-        # 最后一道兜底：动态发现 + 本地快照 + overlay（保证目录不空）
-        live = read_dynamic_models(realm=r)
-        if not live:
-            live = read_local_models(realm=r)
-            known = {mid for mid, _ in live}
-            for key, meta in _overlay_models(r):
-                if key not in known:
-                    live.append((key, meta))
-        entries = merge_catalog(live, realm=r)
-    with _lock:
-        _models_cache[r] = {"at": time.time(), "data": entries,
-                            "source": source}
-    return entries
+        return []
 
-
-def discovery_path(realm):
-    return os.path.join(USAGE_DIR, "model_discovery_%s.json" % realm)
-
-
-def load_discovery(realm):
-    try:
-        with open(discovery_path(realm), encoding="utf-8") as handle:
-            data = json.load(handle)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def save_discovery(realm, rows, source="dynamic"):
-    """保存最近一次成功发现的模型（运行期 overlay，不写内置快照）。"""
-    old = load_discovery(realm)
-    old_keys = {str(item.get("key")) for item in (old.get("models") or [])
-                if isinstance(item, dict) and item.get("key")}
-    new_keys = {str(item.get("key")) for item in (rows or [])
-                if isinstance(item, dict) and item.get("key")}
-    doc = {
-        "realm": realm,
-        "at": time.time(),
-        "source": source,
-        "count": len(new_keys),
-        "added": sorted(new_keys - old_keys),
-        "removed": sorted(old_keys - new_keys),
-        "models": rows or [],
-    }
-    try:
-        os.makedirs(USAGE_DIR, exist_ok=True)
-        tmp = discovery_path(realm) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(doc, handle, ensure_ascii=False, indent=1)
-        os.replace(tmp, discovery_path(realm))
-    except Exception as exc:
-        log("model discovery overlay save failed: %s" % str(exc)[:140],
-            level="WARN", tag="models")
-    return doc
-
-
-def _overlay_models(realm):
-    doc = load_discovery(realm)
     out = []
-    for item in doc.get("models") or []:
-        if not isinstance(item, dict):
-            continue
-        key = item.get("key")
+    for row in rows:
+        key = row.get("key")
         if not key:
             continue
-        meta = dict(item.get("meta") or {})
-        meta.setdefault("discovered", True)
-        meta.setdefault("discovery_source", doc.get("source") or "dynamic")
-        out.append((key, meta))
+        display = row.get("display_name") or key
+        created = 0
+        try:
+            created = int(time.time())
+        except Exception:                                      # noqa: BLE001
+            pass
+        item = {
+            "id": QODER_PREFIX + key,
+            "object": "model",
+            "created": created,
+            "owned_by": "qoder",
+            "provider": "qoder",
+            "realm": "cn",
+            "upstream_key": key,
+            "name": display,
+            "display_name": display,
+            "enabled": bool(row.get("enabled", True)),
+            "available": bool(row.get("available", True)),
+            "multimodal": row.get("multimodal"),
+            "context_window": row.get("context_window"),
+            "thinking": row.get("thinking"),
+            "consumption_rate": row.get("consumption_rate"),
+            "protocols": ["chat_completions"],
+            "aliases": [QODER_PREFIX + key],
+        }
+        if row.get("is_default"):
+            item["is_default"] = True
+        out.append(item)
     return out
 
 
+def qoder_model_name(model):
+    """Only the explicit provider namespace selects Qoder; never probe on Trae traffic."""
+    raw = str(model or "").strip()
+    if not raw.startswith(QODER_PREFIX):
+        return None
+    # Keep detection separate from enablement: disabled providers must not fall
+    # through into the consumer Trae transport.
+    return raw[len(QODER_PREFIX):]
+
+
+def fetch_models(realm=None, refresh=False):
+    """Stable gateway pool catalog; no upstream account data or discovery overlay."""
+    realm = trae_realm(realm or CURRENT_REALM)
+    return [(mid, meta) for mid, meta in read_local_models(realm) if is_chat_model(mid)]
+
+
+def fetch_model_diagnostics(realm, refresh=False):
+    """Panel-only UI catalog for one ready account in the requested realm."""
+    realm = trae_realm(realm)
+    account = POOL.pick(realm=realm) if POOL else None
+    if account is None:
+        return fetch_models(realm), "snapshot:no-account"
+    rows, source = trae_catalog.available_models(realm, account=account, refresh=refresh,
+                                                 with_source=True)
+    return [(row["upstream_key"], row) for row in rows
+            if is_chat_model(row["upstream_key"])], source
+
+
+_CATALOG_DISCOVERY_STATUS = {}  # Panel-only fetch summary; no model names or account data.
+
+
 def refresh_model_discovery(realm=None):
-    """强制刷新一个区的模型发现，写 overlay 并返回差异。"""
-    r = trae_realm(realm or CURRENT_REALM)
-    live = read_dynamic_models(realm=r)
-    source = "dynamic"
-    rows = []
-    if live:
-        rows = [{"key": mid, "meta": dict(meta or {})} for mid, meta in live]
-        save_discovery(r, rows, source="dynamic")
-    else:
-        source = "snapshot"
-        local = read_local_models(realm=r)
-        rows = [{"key": mid, "meta": dict(meta or {})} for mid, meta in local]
-        # 官方动态接口不可用时，保留上次成功发现的模型
-        known = {item["key"] for item in rows}
-        for key, meta in _overlay_models(r):
-            if key not in known:
-                rows.append({"key": key, "meta": meta})
-        # 首次没有 overlay 时把本地快照也记一份，面板能看到“10 个快照模型”；
-        # 已有动态 overlay 时不覆盖，避免动态发现的新模型被快照冲掉。
-        if not load_discovery(r).get("count"):
-            save_discovery(r, rows, source="snapshot")
+    """Compare live panel diagnostics to the local snapshot, without persisting account data."""
+    realm = trae_realm(realm or CURRENT_REALM)
+    rows, source = fetch_model_diagnostics(realm, refresh=True)
+    baseline = {mid for mid, _ in fetch_models(realm)}
+    keys = [mid for mid, _ in rows]
+    result = {"ok": True, "realm": realm, "source": source, "count": len(keys),
+              "added": sorted(set(keys) - baseline), "removed": [],
+              "at": time.time(), "models": keys}
     with _lock:
-        _models_cache.pop(r, None)
-    try:
-        trae_catalog.reload()
-    except Exception:
-        pass
-    doc = load_discovery(r)
-    return {"ok": True, "realm": r, "source": source,
-            "count": len(rows), "added": doc.get("added") or [],
-            "removed": doc.get("removed") or [],
-            "at": doc.get("at") or time.time(),
-            "models": [row["key"] for row in rows]}
+        _CATALOG_DISCOVERY_STATUS[realm] = {k: result[k] for k in ("source", "at")}
+    return result
 
 
 MODEL_PROBE_LOCK = threading.RLock()
@@ -3182,7 +3245,7 @@ def _probe_models_for_scope(scope):
         for mid, meta in fetch_models(realm=realm):
             # 目录里 available=false 的模型当前账号/套餐不允许调用，
             # 默认不探测；否则自动探测会拿 20 个 4023 把任务打成失败。
-            if meta.get("available") is False:
+            if not model_entry(mid, meta, realm=realm).get("available"):
                 continue
             out.append({"key": mid, "realm": realm,
                         "meta": meta or {}})
@@ -3278,91 +3341,27 @@ def model_health_summary():
     return summary
 
 
-def fetch_models_merged():
-    """#26 步4：两区并集，逐条附区域标注。返回 [(mid, meta, realm)]。
-
-    同一上游 key 在两区都有的**只保留一条**（当前区优先），避免客户端看到
-    重复 id；顺序为「当前区在前 + 各自清单顺序」。
-    """
-    out = []
-    seen = set()
-    cur = CURRENT_REALM if CURRENT_REALM in ("cn", "intl") else "cn"
-    for r in (cur, "intl" if cur == "cn" else "cn"):
-        for mid, meta in fetch_models(realm=r):
-            if mid in seen:
-                continue
-            seen.add(mid)
-            out.append((mid, meta, r))
-    return out
+def fetch_models_merged(realm=None):
+    """Return both realm buckets; visibility and deduplication happen after serialization."""
+    cur = trae_realm(realm or CURRENT_REALM)
+    return [(mid, meta, region) for region in (cur, "intl" if cur == "cn" else "cn")
+            for mid, meta in fetch_models(realm=region)]
 
 
-def read_dynamic_models(realm=None):
-    """Trae model_list 动态拉取（PROTOCOL §八）。失败返回 []（回落快照）。
-
-    CN：POST {core}/api/ide/v1/model_list body {"type":"chat"} -> model_configs[]
-    INTL：该 host/path 未注册，返回 403 no schema found -> 走本机缓存/快照。
-    鉴权失败（HTTP 401/403 且不是 no-schema）时先刷新一次 token 再重试。
-    """
-    r = trae_realm(realm or CURRENT_REALM)
-    if r == "intl":
-        # 国际版 model_list 未注册（403 no schema found），直接走内置快照：
-        # 既省上游压力，也避免 403 触发一次无意义的 token 刷新。
-        return []
-    account = POOL.pick(realm=r) if POOL else None
-    if account is None:
-        return []
-    body = json.dumps({"type": "chat"}).encode("utf-8")
-    payload = None
-    refreshed = False
-    for host in trae_core_candidates(r):
-        for attempt in (0, 1):
-            url = validate_public_http_url(
-                host.rstrip("/") + TRAE_MODEL_LIST_PATH)
-            try:
-                req = urllib.request.Request(
-                    url, data=body, method="POST",
-                    headers=trae_auth_headers(account, r, sse=False))
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    payload = json.loads(resp.read().decode("utf-8", "replace"))
-                break
-            except urllib.error.HTTPError as exc:
-                if exc.code in (401, 403) and not refreshed and attempt == 0:
-                    if trae_refresh_account(account, r):
-                        refreshed = True
-                        continue
-                log("model discovery failed on %s: HTTP %s" % (host, exc.code))
-                break
-            except Exception as exc:
-                log("model discovery failed on %s: %s"
-                    % (host, str(exc)[:160]))
-                break
-        if payload is not None:
-            break
-    if payload is None:
-        return []
-    configs = payload.get("model_configs") or payload.get("models") or []
-    out = []
-    for m in configs:
-        if not isinstance(m, dict):
-            continue
-        mid = m.get("name") or m.get("id") or m.get("key")
-        if not mid:
-            continue
-        # 官方原始条目**全字段原样**透传（display_name/model_type/multimodal/
-        # is_default/custom_config/icon... 一律不裁剪），仅补 id/name 兼容键。
-        row = dict(m)
-        row["id"] = mid
-        row.setdefault("name", mid)
-        row.setdefault("display_name", m.get("display_name") or mid)
-        out.append((mid, row))
-    if out:
-        log("model discovery ok: %d chat models from %s" % (len(out), r))
-        try:
-            save_discovery(r, [{"key": mid, "meta": dict(meta or {})}
-                               for mid, meta in out], source="dynamic")
-        except Exception:
-            pass
-    return out
+def dedupe_model_entries(rows):
+    """Prefer a callable duplicate over an unavailable earlier realm row."""
+    by_key = {}
+    for row in rows:
+        key = (row.get("owned_by"), row.get("upstream_key") or row["id"])
+        prior = by_key.get(key)
+        if prior is None or (prior.get("available") is False and row.get("available") is True):
+            by_key[key] = row
+    out = {}
+    for row in by_key.values():
+        prior = out.get(row["id"])
+        if prior is None or (prior.get("available") is False and row.get("available") is True):
+            out[row["id"]] = row
+    return list(out.values())
 
 
 def _parse_hhmm(value):
@@ -3474,22 +3473,18 @@ def model_entry(mid, meta, realm=None):
     item["display_name"] = display_name
     catalog_available = meta.get("available")
     pool_available = model_availability(mid, realm, meta)
-    if mid in SOLO_AGENT_MODELS:
-        # These models are served by the portable SOLO channel; they are not
-        # raw_chat-only and no longer need the desktop App.
-        item["available"] = bool(pool_available)
+    item["available"] = (enabled and bool(pool_available) and catalog_available is not False
+                         and not meta.get("catalog_only"))
+    if meta.get("catalog_only"):
+        item["catalog_only"] = True
+        item["access"] = "catalog_only"
+        item["disabled_reason"] = "当前网关没有这个模型的已知推理通道。"
+    elif realm == "cn" and mid in SOLO_AGENT_MODELS:
         item["access"] = "solo"
-    elif catalog_available is None:
-        item["available"] = bool(pool_available)
-    else:
-        item["available"] = bool(catalog_available) and bool(pool_available)
-        if catalog_available is False:
-            item["catalog_only"] = True
-            item["access"] = "client_catalog"
-            item["disabled_reason"] = (
-                "官方客户端目录中存在该模型；但当前账号的 raw_chat model_list "
-                "未返回它。网关暂未接入 Agent 通道，直接请求会返回 4023；"
-                "这不等于账号套餐不可用。")
+    if meta.get("dynamic"):
+        item["catalog_eligible"] = meta.get("catalog_eligible")
+        if meta.get("catalog_display_name"):
+            item["catalog_display_name"] = meta["catalog_display_name"]
     if realm == "intl" and mid in INTL_UNAVAILABLE_MODELS:
         item["available"] = False
         item["catalog_only"] = True
@@ -3503,8 +3498,7 @@ def model_entry(mid, meta, realm=None):
         item["access"] = "upgrade_required"
         item["disabled_reason"] = "需要升级套餐：当前 Free 计划不可用（官方客户端同样加锁）"
     item["catalog_available"] = catalog_available
-    if catalog_available is not None:
-        item["live"] = bool(meta.get("dynamic")) or bool(catalog_available and not meta.get("dynamic"))
+    item["live"] = bool(meta.get("dynamic"))
     item["dynamic"] = bool(meta.get("dynamic"))
     if realm:
         # #26 步4：该条来自哪个区域（默认单区视图也带，便于面板/客户端标注）
@@ -3804,6 +3798,18 @@ def model_entry(mid, meta, realm=None):
     return item
 
 
+def filter_visible_models(rows, include_unavailable=False):
+    """客户端可见模型列表：默认隐藏 available=False 的目录条目。
+
+    `catalog_only` / 已下线模型仍保留在 `?include_unavailable=1` 和看板里，
+    但普通 OpenAI 客户端默认看不到它们，避免选中后收到 4023/2001。
+    """
+    if include_unavailable:
+        return list(rows or ())
+    return [m for m in (rows or ()) if isinstance(m, dict)
+            and m.get("available") is not False and not m.get("catalog_only")]
+
+
 # ---------------------------------------------------------------------------
 # 请求清洗与归一化
 # ---------------------------------------------------------------------------
@@ -4078,6 +4084,8 @@ def catalog_meta_for(model_key, realm=None):
     Anthropic 入口在调用 trae_anthropic.messages_to_chat 时需要一个 meta，
     否则 effort_from_anthropic 取不到 supported 档位表 -> 思考档位被静默丢弃。
     """
+    if str(model_key or "").startswith("qoder/"):
+        return {}  # Provider metadata must never alias a consumer Trae key.
     model_key = trae_catalog.resolve_upstream_key(model_key, realm=realm or CURRENT_REALM)
     for m in trae_catalog.models_for_realm(realm or CURRENT_REALM):
         if m.get("key") == model_key:
@@ -4413,6 +4421,7 @@ def apply_project_update(tag="", tarball_url=""):
             close_fds=True,
         )
         # flush the HTTP response, then release the port for the helper.
+        log("stopping current gateway for update restart", tag="update")
         threading.Timer(0.8, lambda: os._exit(0)).start()
         return {
             "ok": True,
@@ -6006,6 +6015,8 @@ def trae_auth_headers(account, realm, sse=True, extra=None):
     设备头（X-Device-*）默认不发：国际版风控成因排查已排除设备头（§11.4），
     而多发未验证的头反而可能改变风控判定。需要时用 TRAE_DEVICE_HEADERS=1 打开。
     """
+    # Do not swallow an account-type rejection and retry with embedded headers.
+    trae_accounts.ensure_personal_account(account)
     if _trae_client is not None and hasattr(_trae_client, "auth_headers"):
         try:
             headers = dict(_trae_client.auth_headers(
@@ -6087,6 +6098,67 @@ def _solo_tools(payload):
     return out
 
 
+def _solo_image_limits():
+    """Image budgets are server configuration, in decoded bytes."""
+    names = ("TRAE_SOLO_MAX_IMAGE_BYTES", "TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES")
+    limits = []
+    for name, default in zip(names, (5 * 1024 * 1024, 10 * 1024 * 1024)):
+        try:
+            value = int(os.environ.get(name, default))
+            if value > 0:
+                limits.append(value)
+                continue
+        except ValueError:
+            pass
+        raise ValueError(f"{name} must be a positive integer in bytes")
+    if limits[0] > limits[1]:
+        raise ValueError(f"{names[0]} cannot exceed {names[1]}")
+    return tuple(limits)
+
+
+_SOLO_IMAGE_LIMIT, _SOLO_IMAGE_TOTAL_LIMIT = _solo_image_limits()
+_SOLO_IMAGE_HEADERS = frozenset("data:" + mime + ";base64" for mime in
+                               ("image/png", "image/jpeg", "image/webp", "image/gif"))
+
+
+class SoloRequestError(RuntimeError):
+    """The client request cannot be represented on the SOLO upstream."""
+
+
+class SoloImageError(ValueError):
+    """An invalid or unsupported image in the request."""
+
+
+def _solo_inline_image(part, role, remaining):
+    if role != "user":
+        raise SoloImageError("SOLO images are supported only in user messages")
+    image = part.get("image_url")
+    url = image.get("url") if isinstance(image, dict) else None
+    if part.get("type") != "image_url" or not isinstance(url, str):
+        raise SoloImageError("SOLO images require an image_url part with image_url.url")
+    header, sep, encoded = url.partition(",")
+    if not sep or header not in _SOLO_IMAGE_HEADERS or not encoded:
+        raise SoloImageError("SOLO supports only inline base64 PNG, JPEG, WebP or GIF images; remote URLs are not supported")
+    limit = min(_SOLO_IMAGE_LIMIT, remaining)
+    def too_large():
+        scope = "single image" if _SOLO_IMAGE_LIMIT <= remaining else "request total"
+        return SoloImageError(
+            f"SOLO image size limit exceeded ({scope}; decoded limits: "
+            f"{_SOLO_IMAGE_LIMIT} bytes per image, {_SOLO_IMAGE_TOTAL_LIMIT} bytes per request)")
+
+    if len(encoded) > 4 * ((limit + 2) // 3):
+        raise too_large()
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise SoloImageError("Invalid base64 data in SOLO image") from None
+    if not decoded:
+        raise SoloImageError("Invalid base64 data in SOLO image")
+    if len(decoded) > limit:
+        raise too_large()
+    return {"type": "image_url", "image_url": {"url": url}}, len(decoded)
+
+
 def _solo_messages(payload):
     """调用方 messages -> SOLO messages（保留工具往返需要的消息结构）。
 
@@ -6108,6 +6180,7 @@ def _solo_messages(payload):
             if call_id and fn.get("name"):
                 id_to_name[call_id] = str(fn["name"])
     messages = []
+    remaining_image_bytes = _SOLO_IMAGE_TOTAL_LIMIT
     for item in payload.get("messages") or []:
         if not isinstance(item, dict):
             continue
@@ -6122,6 +6195,12 @@ def _solo_messages(payload):
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "text":
                     blocks.append({"type": "text", "text": str(part.get("text") or "")})
+                elif isinstance(part, dict) and (
+                        part.get("type") in ("image_url", "image", "input_image")
+                        or "image_url" in part):
+                    image, size = _solo_inline_image(part, item.get("role"), remaining_image_bytes)
+                    blocks.append(image)
+                    remaining_image_bytes -= size
         elif content is None:
             blocks = []
         else:
@@ -6135,7 +6214,7 @@ def _solo_messages(payload):
                 fn = call.get("function") if isinstance(call.get("function"), dict) else {}
                 name = str(fn.get("name") or "").strip()
                 if not name:
-                    raise RuntimeError("assistant.tool_calls 缺少 function.name，无法回灌上游")
+                    raise SoloRequestError("assistant.tool_calls 缺少 function.name，无法回灌上游")
                 arguments = fn.get("arguments")
                 if isinstance(arguments, (dict, list)):
                     arguments = json.dumps(arguments, ensure_ascii=False)
@@ -6156,9 +6235,9 @@ def _solo_messages(payload):
             call_id = str(item.get("tool_call_id") or "").strip()
             name = id_to_name.get(call_id) or str(item.get("name") or "").strip()
             if not call_id:
-                raise RuntimeError("tool 消息缺少 tool_call_id，无法回灌上游")
+                raise SoloRequestError("tool 消息缺少 tool_call_id，无法回灌上游")
             if not name:
-                raise RuntimeError("无法把 tool_call_id 映射到工具名（历史里缺少对应 assistant.tool_calls）")
+                raise SoloRequestError("无法把 tool_call_id 映射到工具名（历史里缺少对应 assistant.tool_calls）")
             message["tool_call_id"] = call_id
             message["name"] = name
         if not message["content"] and not message.get("tool_calls"):
@@ -6195,12 +6274,31 @@ def _solo_tool_calls(slots):
     return out
 
 
-def _solo_request(account, payload, timeout=180):
-    """构造并发出一次 SOLO 请求，返回 (resp, model)。
+def _solo_body(payload, model):
+    messages = _solo_messages(payload)
+    if not messages:
+        raise SoloRequestError("messages must not be empty")
+    try:
+        max_tokens = int(payload.get("max_tokens") or 1000000)
+    except (ValueError, TypeError, OverflowError):
+        raise SoloRequestError("SOLO max_tokens must be an integer") from None
+    body = {
+        "messages": messages,
+        "function": solo_function_for(model),
+        "stream": True,
+        "config_name": model,
+        "model": model,
+        "max_tokens": max_tokens,
+    }
+    tools = _solo_tools(payload)
+    if tools:
+        body["tools"] = tools
+    return body
 
-    抽出来的原因：非流式 trae_solo_chat 与流式 trae_solo_stream 需要完全同一套
-    请求头/请求体（尤其设备身份与 tools.parameters 的字符串化），不能各写一份。
-    """
+
+def _open_solo_chat(account, body_bytes, timeout):
+    # SOLO is the consumer CN transport too; never send a tenant token here.
+    trae_accounts.ensure_personal_account(account)
     token = str(getattr(account, "token", "") or "").strip()
     if not token:
         raise RuntimeError("account access token is empty")
@@ -6235,145 +6333,129 @@ def _solo_request(account, payload, timeout=180):
         "X-Device-Brand": "83DG",
         "Request-Traffic-Type": "prod",
     }
-    model = str(payload.get("model") or "deepseek-v4.1-flash").strip()
-    model = (_solo_agent_only_key(model)
-             or SOLO_MODEL_ALIASES.get(model, model).removesuffix("-solo"))
-    messages = _solo_messages(payload)
-    if not messages:
-        raise RuntimeError("messages must not be empty")
-    body = {
-        "messages": messages,
-        # 见 SOLO_AGENT_ONLY 注释：agent-only 的 key 只认 solo_agent_remote。
-        "function": solo_function_for(model),
-        "stream": True,
-        "config_name": model,
-        "model": model,
-        "max_tokens": int(payload.get("max_tokens") or 1000000),
-    }
-    tools = _solo_tools(payload)
-    if tools:
-        body["tools"] = tools
     req = urllib.request.Request(
         "https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat",
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers=headers, method="POST")
-    resp = urllib.request.urlopen(req, timeout=timeout)
-    return resp, model
+        data=body_bytes, headers=headers, method="POST")
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
-def _solo_iter_events(resp):
-    """逐行解析上游 SSE，产出 dict 事件；上游错误帧直接抛 RuntimeError。"""
+def _solo_deltas(resp):
+    """Yield (chat delta, finish reason, usage). Release calls only after validation."""
+    has_text = False
+    tool_slots = {}
+    finish_reason = None
+    usage = None
     for raw_line in resp:
-        event = _solo_data_object(raw_line.decode("utf-8", "replace"))
+        line = raw_line.decode("utf-8", "replace").strip()
+        if line.startswith("data:") and line[5:].strip() == "[DONE]":
+            finish_reason = finish_reason or "stop"
+            break
+        event = _solo_data_object(line)
         if event is None:
             continue
-        if event.get("code") not in (None, 0):
-            raise RuntimeError("solo error %s: %s" % (event.get("code"), event.get("message") or event.get("msg") or ""))
-        yield event
-
-
-def trae_solo_stream(account, payload, timeout=180):
-    """流式版 SOLO 通道：逐帧 yield (kind, value)。
-
-    kind 取值：
-      "text"       增量正文（上游 response 片段本身就是增量，不必再切）
-      "reasoning"  增量思维链
-      "tool_calls" 上游增量 tool_calls 帧（首帧给 id/name，后续帧只给 arguments 片段）
-      "usage"      {"prompt_tokens", "completion_tokens", "total_tokens"}
-      "finish"     上游 finish_reason
-    上游在收尾时才带 token 用量，所以调用方必须等流走完才拿得到 usage。
-    """
-    resp, _model = _solo_request(account, payload, timeout)
-    try:
-        for event in _solo_iter_events(resp):
-            text = event.get("response")
-            if isinstance(text, str) and text:
-                yield ("text", text)
-            reasoning = event.get("reasoning_content")
-            if isinstance(reasoning, str) and reasoning:
-                yield ("reasoning", reasoning)
-            calls = event.get("tool_calls")
-            if isinstance(calls, list) and calls:
-                yield ("tool_calls", calls)
-            if "prompt_tokens" in event:
-                yield ("usage", {
-                    "prompt_tokens": int(event.get("prompt_tokens") or 0),
-                    "completion_tokens": int(event.get("completion_tokens") or 0),
-                    "total_tokens": int(event.get("total_tokens") or 0),
-                })
-            if event.get("finish_reason"):
-                yield ("finish", str(event["finish_reason"]))
-    finally:
+        terminal = _terminal_provider_from_payload(event)
+        if terminal is not None:
+            raise terminal
+        if event.get("code") not in (None, 0, "0") or event.get("error"):
+            code = event.get("code")
+            message = event.get("message") or event.get("msg") or event.get("error") or ""
+            status, _, _ = trae_error_status(code, message)
+            raise UpstreamStatus(status, "solo error %s: %s" % (code, message))
+        delta = {}
+        if event.get("reasoning_content"):
+            delta["reasoning_content"] = str(event["reasoning_content"])
+        if event.get("response"):
+            delta["content"] = str(event["response"])
+            has_text = True
+        if delta:
+            yield delta, None, None
+        # 上游 tool_calls 是增量帧：首帧给 id/name，后续帧只给 arguments 片段
+        for call in event.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            try:
+                index = int(call.get("index") or 0)
+            except (TypeError, ValueError):
+                index = 0
+            slot = tool_slots.setdefault(index, {"id": "", "name": "", "arguments": ""})
+            if call.get("id"):
+                slot["id"] = str(call["id"])
+            fn = call.get("function_call")
+            if isinstance(fn, dict):
+                if fn.get("name"):
+                    slot["name"] = str(fn["name"])
+                fragment = fn.get("arguments")
+                if isinstance(fragment, str) and fragment:
+                    slot["arguments"] += fragment
+        if event.get("finish_reason"):
+            finish_reason = str(event["finish_reason"])
+        if "prompt_tokens" in event:
+            try:
+                usage = {key: int(event.get(key) or 0) for key in
+                         ("prompt_tokens", "completion_tokens", "total_tokens")}
+            except (TypeError, ValueError):
+                # 用量字段畸形只影响记账（记为 usage_missing），不能把已经
+                # 生成好的正文变成半截断流。
+                usage = None
+    if not finish_reason:
+        raise UpstreamStatus(502, "SOLO stream ended before a finish reason or [DONE]")
+    if tool_slots:
+        if finish_reason not in ("stop", "tool_calls"):
+            raise InvalidToolArguments()
         try:
-            resp.close()
-        except Exception:
-            pass
+            calls = _solo_tool_calls(tool_slots)
+        except RuntimeError as exc:
+            raise InvalidToolArguments() from exc
+        yield {"tool_calls": calls}, None, None
+        finish_reason = "tool_calls"
+    elif not has_text:
+        raise UpstreamStatus(502, "solo returned empty content")
+    if usage is not None:
+        yield None, None, usage
+    yield {}, finish_reason, None
+
 
 def trae_solo_chat(account, payload, timeout=180):
-    """POST /api/agent/v3/llm_utils_chat (function=solo_work_lite / solo_agent).
-
-    This is the portable Trae SOLO channel used by Agent models. It only needs
-    the account access token plus the device identity; no SQLCipher, no AHA,
-    no local Trae CN process.
-    """
-    resp, model = _solo_request(account, payload, timeout)
-    text_parts = []
-    reasoning_parts = []
-    tool_slots = {}
-    finish_reason = "stop"
-    usage = {}
+    """Collect the SOLO stream for the Chat Completions and agent endpoints."""
+    name = str(payload.get("model") or "deepseek-v4.1-flash").strip()
+    model = _routed_solo_key(name) or name.removesuffix("-solo")
+    # Validate the account before processing the request, including empty requests.
+    trae_accounts.ensure_personal_account(account)
+    body = json.dumps(_solo_body(payload, model), ensure_ascii=False).encode("utf-8")
     try:
-        for event in _solo_iter_events(resp):
-            if event.get("response"):
-                text_parts.append(str(event["response"]))
-            if event.get("reasoning_content"):
-                reasoning_parts.append(str(event["reasoning_content"]))
-            # 上游 tool_calls 是增量帧：首帧给 id/name，后续帧只给 arguments 片段
-            for call in event.get("tool_calls") or []:
-                if not isinstance(call, dict):
-                    continue
-                try:
-                    index = int(call.get("index") or 0)
-                except (TypeError, ValueError):
-                    index = 0
-                slot = tool_slots.setdefault(index, {"id": "", "name": "", "arguments": ""})
-                if call.get("id"):
-                    slot["id"] = str(call["id"])
-                fn = call.get("function_call")
-                if isinstance(fn, dict):
-                    if fn.get("name"):
-                        slot["name"] = str(fn["name"])
-                    fragment = fn.get("arguments")
-                    if isinstance(fragment, str) and fragment:
-                        slot["arguments"] += fragment
-            if event.get("finish_reason"):
-                finish_reason = str(event["finish_reason"])
-            if "prompt_tokens" in event:
-                usage = {"prompt_tokens": int(event.get("prompt_tokens") or 0),
-                         "completion_tokens": int(event.get("completion_tokens") or 0),
-                         "total_tokens": int(event.get("total_tokens") or 0)}
+        resp = _open_solo_chat(account, body, timeout)
+    except urllib.error.HTTPError as exc:
+        with exc:
+            detail = exc.read(2000).decode("utf-8", "replace")
+        raise RuntimeError("solo HTTP %s: %s" % (exc.code, detail[:800])) from exc
+    text, reasoning = [], []
+    calls, usage, finish = [], {}, None
+    try:
+        for delta, reason, counts in _solo_deltas(resp):
+            if delta:
+                if "content" in delta:
+                    text.append(delta["content"])
+                if "reasoning_content" in delta:
+                    reasoning.append(delta["reasoning_content"])
+                if "tool_calls" in delta:
+                    calls = delta["tool_calls"]
+            if counts is not None:
+                usage = counts
+            if reason:
+                finish = reason
+    except TerminalProviderError:
+        raise
+    except UpstreamStatus as exc:
+        raise RuntimeError(exc.detail) from exc
     finally:
-        try:
-            resp.close()
-        except Exception:
-            pass
-    content = "".join(text_parts)
-    tool_calls = _solo_tool_calls(tool_slots)
-    if not content and not tool_calls:
-        raise RuntimeError("solo returned empty content")
-    if tool_calls:
-        # 上游若在工具调用没走完就结束（长度截断 / 内容过滤 / 其它失败终止），
-        # 这些 tool_calls 不可执行，不能包装成 finish_reason=tool_calls 给下游。
-        if finish_reason not in ("stop", "tool_calls"):
-            raise RuntimeError("solo 终止原因 %s，tool_calls 可能不完整，拒绝返回" % finish_reason)
-        finish_reason = "tool_calls"
-    return {"content": content, "reasoning": "".join(reasoning_parts),
-            "tool_calls": tool_calls,
-            "finish_reason": finish_reason, "usage": usage,
-            "model": model}
+        resp.close()
+    return {"content": "".join(text), "reasoning": "".join(reasoning),
+            "tool_calls": calls, "finish_reason": finish, "usage": usage, "model": model}
+
 
 def trae_open_chat(account, realm, body, host=None, timeout=600):
     """打开一次 llm_raw_chat（始终流式返回 SSE，协议 §六）。"""
+    trae_accounts.ensure_personal_account(account)
     realm = trae_realm(realm)
     if _trae_client is not None and hasattr(_trae_client, "open_chat") \
             and host is None:
@@ -6688,7 +6770,7 @@ TRAE_ERROR_MAP = {
     1001: (401, "auth"),             # 鉴权失败 -> 刷新 token / 换号
     4001: (400, "invalid_request"),  # 参数非法 -> 直接回客户端，不重试
     3003: (502, "prompt_pipeline"),
-    4015: (403, "risk_control"),     # 国际版账号/出口风控 -> 冷却换号
+    4015: (403, "risk_control"),     # 上游拒绝 -> 只冷却命中账号，终止当前请求
     4019: (403, "risk_control"),
     4008: (429, "quota_exceeded"),   # 免费额度用尽，不是 4015 风控
     4023: (400, "model_unknown"),    # 模型未知 -> 用 model_list 的 name
@@ -6698,8 +6780,7 @@ TRAE_ERROR_MAP = {
 def trae_error_status(code, message="", error=""):
     """Trae 错误码 -> (http_status, detail, kind)。
 
-    detail 里带 kind 与原始文案：上层（friendly_upstream_error /
-    _handle_envelope_account_cooldown）据此决定「换号 / 不重试 / 冷却」。
+    detail 里带 kind 与原始文案，供客户端错误消息和日志展示。
     """
     try:
         code_i = int(code)
@@ -6710,6 +6791,32 @@ def trae_error_status(code, message="", error=""):
     detail = "trae %s %s: %s" % (code_i or "?", kind,
                                  text[:300] or "(no upstream message)")
     return status, detail, kind
+
+
+def _provider_risk_code(code):
+    # The provider sends integer codes and their exact string equivalents.
+    if type(code) is int and code in (4015, 4019):
+        return code
+    if isinstance(code, str) and code in ("4015", "4019"):
+        return int(code)
+    return None
+
+
+def _terminal_provider_code(code):
+    if (type(code) is int and code == 4008) or code == "4008":
+        return ProviderQuota()
+    risk_code = _provider_risk_code(code)
+    return ProviderRisk(risk_code) if risk_code is not None else None
+
+
+def _terminal_provider_from_payload(payload):
+    if not isinstance(payload, dict):
+        return None
+    code = payload.get("code")
+    error = payload.get("error")
+    if code in (None, "") and isinstance(error, dict):
+        code = error.get("code")
+    return _terminal_provider_code(code)
 
 
 # ---- 用量归一 -------------------------------------------------------------
@@ -7434,11 +7541,6 @@ def friendly_upstream_error(code, detail):
         return ("Trae 免费额度已用尽（4008 quota exceeded）：等待额度恢复或升级套餐；"
                 "这不是 4015 风控。上游详情：%s" % (detail[:240] or "(无详情)"),
                 "quota_exceeded")
-    if "risk_control" in detail:
-        return ("上游风控命中（Trae 4015/4019：账号或出口地区限制）。网关已冷却"
-                "该账号并换号；请使用与账号同区的出口、稍后重试或更换账号——"
-                "原地重试不会解决。上游详情：%s" % (detail[:240] or "(无详情)"),
-                "risk_control")
     if "trae 4023" in detail or "model_unknown" in detail:
         return ("上游不认识该模型（Trae 4023）。若 /v1/models 里该条 "
                 "available=false / catalog_only=true，表示目录里有、但当前账号的 "
@@ -7476,8 +7578,27 @@ def _to_int_status(status):
         return 502
 
 
+def _upstream_status_message(exc):
+    if isinstance(exc, TerminalProviderError):
+        return exc.detail, "risk_control" if isinstance(exc, ProviderRisk) else "quota_exceeded"
+    return friendly_upstream_error(_to_int_status(exc.status), exc.detail)
+
+
+def _note_provider_risk(account, exc, model):
+    if account is not None:
+        account.note_error("Trae %d: provider refusal" % exc.provider_code,
+                           code=exc.provider_code, model=model)
+        log("account %s received provider refusal %d; stopping this request"
+            % (account.uid[:8], exc.provider_code), level="WARN", tag="chat")
+
+
 def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None):
-    """信封层非 200（如 403 队列满/Token被拒、429 等）冷却该账号并解绑会话，触发下次选号轮换。"""
+    """Apply account state for a non-200 SSE envelope."""
+    if isinstance(exc, ProviderRisk):
+        _note_provider_risk(account, exc, model)
+        return
+    if isinstance(exc, ProviderQuota):
+        return
     detail = getattr(exc, "detail", "") or ""
     if "4008" in detail or "exceeded the quota" in detail.lower():
         return
@@ -7516,8 +7637,7 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
         dead = trae_accounts.session_dead(detail)
         # 10605 排队冷却为模型级或账号级
         is_queue = "10605" in detail or "isQueued" in detail
-        risk = "risk_control" in detail
-        cd = 300 if dead else (retry_secs if is_queue else (120 if risk else 60))
+        cd = 300 if dead else (retry_secs if is_queue else 60)
         if "trae 1001" in detail or " auth:" in detail:
             # 鉴权失败：先尝试刷新 token（换号之前最省的一步）
             try:
@@ -7533,11 +7653,6 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
                                     % (status_int, detail[:80]),
                                     code=status_int, cooldown=cd,
                                     model=model if is_queue else None)
-        if risk:
-            log("account %s hit upstream RISK CONTROL (HTTP %s): cooling %.0fs "
-                "and rotating - use a same-realm egress / another account, "
-                "do not retry in place" % (account.uid[:8], status_int, cd),
-                level="WARN", tag="chat")
         log("account %s rejected via envelope (HTTP %s, queue=%s), cooling for "
             "%.0fs (requested %ds, realm_ready=%d) and rotating"
             % (account.uid[:8], status_int, is_queue, float(actual or 0), cd,
@@ -7564,7 +7679,7 @@ def should_retry_envelope(exc, emitted_bytes, attempt):
     层重试覆盖不到。只要 **尚未向客户端发出任何字节**、未超预算、且错误属
     瞬时类（418/5xx/provider_error，且非客户端参数错），就值得重开。
     """
-    if isinstance(exc, InvalidToolArguments):
+    if isinstance(exc, (TerminalProviderError, InvalidToolArguments)):
         return False
     if emitted_bytes:
         return False
@@ -7573,26 +7688,22 @@ def should_retry_envelope(exc, emitted_bytes, attempt):
     status_int = _to_int_status(getattr(exc, "status", 502))
     detail = getattr(exc, "detail", "") or ""
     # 401/403 (含 10605 排队被拒) 与 429 在未吐出字节前均允许通过 reopen 换号重试
-    # 风控（国际版 4015/4019）换号也没用、重开只会加速风控升级：
-    # 一次就够，交给客户端退避（PROTOCOL §11.4）。
-    if "risk_control" in detail:
-        return False
     if status_int in (401, 403, 429):
         return True
     return _is_transient_upstream(status_int, detail)
 
 
 def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
-                                  holder, account):
+                                  holder, account, *, opener=None):
     """非流式：流内瞬时错误信封 / 传输抖动 -> 重开上游重新聚合。
 
     仅用于客户端尚未收到任何字节的非流式路径。返回 (chat_obj, account)：
       - 最终信封错误以 UpstreamStatus 抛出（调用方既有分支处理：记账+友好提示）
-      - 重开时 open_upstream 的 RateLimited/HTTPError 记日志后仍以**原信封**
-        错误上抛（原错误才是本次请求的真实结果，且其分支已具备友好映射）
+      - 重开遇到上游终止业务错误时保留该错误；其他重开失败沿用原错误。
       - 传输层瞬时错误（TLS EOF 等）同样触发重开
     传入的 resp 由调用方的 with/finally 关闭；本函数只负责关闭重开的新连接。
     """
+    opener = opener or open_upstream
     cur = resp
     try:
         for attempt in range(TRANSIENT_MAX_RETRIES + 1):
@@ -7610,8 +7721,10 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                        TRANSIENT_MAX_RETRIES + 1), level="WARN", tag="chat")
                 time.sleep(attempt + 1)
                 try:
-                    new_resp, account, _ = open_upstream(
+                    new_resp, account, _ = opener(
                         payload, session_key=session_key, target_realm=realm)
+                except TerminalProviderError:
+                    raise
                 except Exception as reopen_exc:
                     log("reopen after envelope error failed: %s"
                         % str(reopen_exc)[:160], level="WARN", tag="chat")
@@ -7632,8 +7745,10 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                        str(exc)[:120]), level="WARN", tag="chat")
                 time.sleep(attempt + 1)
                 try:
-                    new_resp, account, _ = open_upstream(
+                    new_resp, account, _ = opener(
                         payload, session_key=session_key, target_realm=realm)
+                except TerminalProviderError:
+                    raise
                 except Exception as reopen_exc:
                     log("reopen after transport error failed: %s"
                         % str(reopen_exc)[:160], level="WARN", tag="chat")
@@ -7706,7 +7821,7 @@ def pool_guard(account, model, realm, tokens=0):
     return bool(result), "", ""
 
 
-def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
+def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, *, solo_model=None):
     """构造 Trae 请求体并打开上游 SSE。返回 (resp, account, body_bytes)。
 
     usage_ctx：可选**出参** dict，回填推理档位审计信息（effort_requested =
@@ -7715,7 +7830,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
     账号轮换规则（PROTOCOL §六 / §11.4，code 语义由 trae_accounts.note_error 定义）：
       · 1001 / HTTP 401/403：先刷新 token 原地重试一次，仍失败 -> breaker 换号
       · 4001 / 4023        ：客户端参数 / 模型名问题 -> 立即失败，不换号不重试
-      · 4015 / 4019        ：账号/出口风控 -> 冷却换号，绝不原地轰炸
+      · 4015 / 4019        ：上游拒绝 -> 只冷却命中账号，终止当前请求
       · 429                ：模型粒度频控 -> 冷却换号
       · 5xx / 传输抖动     ：同账号快速重试（1s/2s），仍失败短冷却换号
     HTTP 200 + event:error 形态由 iter_inner_sse 抛 UpstreamStatus，交给
@@ -7730,10 +7845,15 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
                 % (realm, CURRENT_REALM, model), tag="realm")
             if usage_ctx is not None:
                 usage_ctx["realm_reason"] = auto_realm_reason(model, realm)
-    model_key = trae_catalog.resolve_upstream_key(model, realm=realm)
-
-    # 请求体与账号无关（鉴权在头上），构造一次即可
-    body_obj = build_trae_body(payload, None, model_key, realm=realm)
+    # Both transports share account selection, quota guards and the lifetime of the slot.
+    model_key = solo_model or trae_catalog.resolve_upstream_key(model, realm=realm)
+    if solo_model:
+        enforce_model_context(payload, model, realm)
+        if model_key != model:
+            enforce_model_context(payload, model_key, realm)
+        body_obj = _solo_body(payload, model_key)
+    else:
+        body_obj = build_trae_body(payload, None, model_key, realm=realm)
     body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     if usage_ctx is not None:
         usage_ctx["effort_requested"] = requested_effort(payload)
@@ -7799,8 +7919,11 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
         host_i = 0
 
         while True:
+            terminal = None
             try:
-                if _trae_client is not None and hasattr(_trae_client, "open_chat"):
+                if solo_model:
+                    resp = _open_solo_chat(account, body_bytes, timeout=180)
+                elif _trae_client is not None and hasattr(_trae_client, "open_chat"):
                     resp = trae_open_chat(account, realm, body_obj, timeout=600)
                 else:
                     url = validate_public_http_url(
@@ -7812,9 +7935,19 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
                 break
             except urllib.error.HTTPError as exc:
                 try:
-                    detail = exc.read(600).decode("utf-8", "replace")
+                    # Legacy urllib transport: parse a bounded, complete JSON body
+                    # separately from the shorter diagnostic used for other errors.
+                    raw = exc.read(64 * 1024 + 1)
+                    detail = raw[:600].decode("utf-8", "replace")
+                    if len(raw) <= 64 * 1024:
+                        terminal = _terminal_provider_from_payload(_trae_json_or_none(raw))
                 except Exception:
                     detail = ""
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
                 try:
                     exc.qoder_detail = detail
                     exc.trae_detail = detail
@@ -7824,8 +7957,14 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
                 code = int(exc.code)
             except Exception as exc:
                 exc_obj = exc
+                if isinstance(exc, getattr(_trae_client, "UpstreamError", ())):
+                    terminal = _terminal_provider_code(exc.code)
                 code, detail = trae_exc_code_detail(exc)
 
+            if terminal is not None:
+                if isinstance(terminal, ProviderRisk):
+                    _note_provider_risk(account, terminal, model)
+                raise terminal
             if code in (401, 403) and not refreshed:
                 if trae_refresh_account(account, realm, force=True):
                     refreshed = True
@@ -7875,8 +8014,8 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
         if code == 429:
             # 4008 是免费额度用尽，不是账号/出口故障：不要冷却账号、不要换号，
             # 直接把 429 交给客户端（额度恢复后可立即继续用）。
-            if "4008" in detail or "exceeded the quota" in detail.lower():
-                raise UpstreamStatus(429, detail or "quota exceeded")
+            if "exceeded the quota" in detail.lower():
+                raise ProviderQuota()
             account.note_error("HTTP 429 (model throttled)", code=429,
                                model=model, cooldown=60)
             log("account %s throttled on '%s' (429), cooling 60s"
@@ -8129,8 +8268,24 @@ def iter_inner_sse(resp, holder=None, allowed_names=None):
         return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
                 ).encode("utf-8")
 
+    if holder.get("solo_model"):
+        try:
+            for delta, finish, usage in _solo_deltas(resp):
+                if usage is not None:
+                    holder["usage"] = usage
+                yield frame(delta, finish, usage)
+        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
+            # A socket reset on the provider side still needs a terminal event downstream.
+            raise UpstreamStatus(502, "SOLO stream interrupted: %s" % exc) from exc
+        return
+
     for event, data in iter_trae_events(resp):
         obj = data if isinstance(data, dict) else {}
+        if event == "error" or (event == "message"
+                                and isinstance(obj.get("error"), dict)):
+            terminal = _terminal_provider_from_payload(obj)
+            if terminal is not None:
+                raise terminal
         if event == "metadata":
             session_id = str(obj.get("session_id") or "")
             if session_id:
@@ -8496,6 +8651,60 @@ def _unwrap_custom_input(args):
     return args
 
 
+def _solo_response_tools(tools, messages, tool_choice=None):
+    """Map client-side Responses tools to SOLO functions and retain their wire identities."""
+    declared = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "namespace":
+            declared.extend((tool.get("name"), member) for member in tool.get("tools") or []
+                            if isinstance(member, dict))
+        else:
+            declared.append((None, tool))
+    # Reserve top-level names so even colliding namespace/member spellings stay distinct.
+    reserved = {tool.get("name") for ns, tool in declared if not ns}
+    namespaces = {}
+    custom = set()
+    functions = []
+    for namespace, tool in declared:
+        name = tool.get("name")
+        if not name or tool.get("type") not in ("function", "custom"):
+            continue  # Hosted tools have no executor on the SOLO upstream.
+        alias = name
+        if namespace:
+            alias = "%s__%s" % (namespace, name)
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", alias) or alias in reserved:
+                suffix = hashlib.sha256(json.dumps([namespace, name]).encode()).hexdigest()[:16]
+                label = re.sub(r"[^A-Za-z0-9_-]", "_", name[:44])
+                alias = "ns_%s_%s" % (label, suffix)
+            n = 0
+            while alias in reserved:
+                n += 1
+                alias = "%s_%d" % (alias[:48], n)
+            reserved.add(alias)
+            namespaces[alias] = (namespace, name)
+        if tool.get("type") == "custom":
+            custom.add(alias)
+            tool = _downgrade_custom_tool(tool)
+        functions.append(dict(tool, name=alias))
+    by_name = {identity: alias for alias, identity in namespaces.items()}
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            fn = call["function"]
+            ns = fn.pop("namespace", None)
+            if ns:
+                # Tools can be removed between turns. Preserve the historical identity.
+                fn["name"] = by_name.get((ns, fn["name"]), "%s__%s" % (ns, fn["name"]))
+    if tool_choice == "none":
+        functions = []
+    elif isinstance(tool_choice, dict) and tool_choice.get("type") in ("function", "custom"):
+        name = tool_choice.get("name")
+        selected = by_name.get((tool_choice.get("namespace"), name), name)
+        functions = [tool for tool in functions if tool["name"] == selected]
+    return functions, namespaces, custom
+
+
 def responses_to_chat(payload):
     """Translate a Responses API request body into a Chat Completions body."""
     messages = []
@@ -8583,6 +8792,7 @@ def responses_to_chat(payload):
                     "function": {
                         "name": item.get("name") or "",
                         "arguments": item.get("arguments") or "{}",
+                        **({"namespace": item["namespace"]} if item.get("namespace") else {}),
                     },
                 }
                 if messages and messages[-1].get("role") == "assistant":
@@ -8612,6 +8822,7 @@ def responses_to_chat(payload):
                     "type": "function",
                     "function": {
                         "name": item.get("name") or "",
+                        **({"namespace": item["namespace"]} if item.get("namespace") else {}),
                         "arguments": json.dumps({"input": raw_input},
                                                 ensure_ascii=False),
                     },
@@ -8692,7 +8903,7 @@ def _responses_usage(u):
     }
 
 
-def chat_to_response(chat_obj, model, custom_names=None):
+def chat_to_response(chat_obj, model, custom_names=None, namespaces=None):
     """Fold a Chat Completions object into a Responses API response object.
 
     custom_names: the set of tool names the client declared as freeform.
@@ -8715,8 +8926,9 @@ def chat_to_response(chat_obj, model, custom_names=None):
     for tc in msg.get("tool_calls") or []:
         fn = tc.get("function") or {}
         call_id = tc.get("id") or _new_id("call_")
-        name = fn.get("name") or ""
-        if name and name in custom_names:
+        alias = fn.get("name") or ""
+        namespace, name = (namespaces or {}).get(alias, (None, alias))
+        if alias in custom_names:
             output.append({
                 "id": _new_id("ctc_"),
                 "type": "custom_tool_call",
@@ -8734,6 +8946,8 @@ def chat_to_response(chat_obj, model, custom_names=None):
                 "name": name,
                 "arguments": fn.get("arguments") or "{}",
             })
+        if namespace:
+            output[-1]["namespace"] = namespace
     # DeepSeek DSML 工具调用回退
     if not (msg.get("tool_calls")):
         dsml_calls, clean_t = parse_dsml_tool_calls(text)
@@ -8784,8 +8998,9 @@ def stream_responses_events(inner_lines, model, holder):
 
     inner_lines: 已解包的 "data: {chunk}" 行迭代器（iter_inner_sse 输出）。
     """
-    resp_id, msg_id, rs_id = _new_id("resp_"), _new_id("msg_"), _new_id("rs_")
-    created = int(time.time())
+    resp_id = holder.get("resp_id") or _new_id("resp_")
+    msg_id, rs_id = _new_id("msg_"), _new_id("rs_")
+    created = holder.setdefault("created_at", int(time.time()))
     # 上游重开后本生成器会被重建：若 seq 从 0 重来，客户端看到的
     # sequence_number 会回退。从 holder 恢复历史最大号，保证严格单调。
     seq = int(holder.get("seq") or 0) if isinstance(holder, dict) else 0
@@ -8801,6 +9016,7 @@ def stream_responses_events(inner_lines, model, holder):
     text_buffer = ""
     dsml_tool_calls = []
     custom_names = set(holder.get("custom_names") or ())
+    namespaces = holder.get("namespaces") or {}
 
     def resp_obj(status):
         obj = {
@@ -8848,8 +9064,9 @@ def stream_responses_events(inner_lines, model, holder):
                                 "annotations": []}]
         return item
 
-    yield ev("response.created", {"response": resp_obj("in_progress")})
-    yield ev("response.in_progress", {"response": resp_obj("in_progress")})
+    if not seq:  # A pre-output retry continues the same response.
+        yield ev("response.created", {"response": resp_obj("in_progress")})
+        yield ev("response.in_progress", {"response": resp_obj("in_progress")})
     for raw in inner_lines:
         data = strip_data_prefix(raw.decode("utf-8", "replace")
                                  if isinstance(raw, bytes) else raw)
@@ -8885,25 +9102,29 @@ def stream_responses_events(inner_lines, model, holder):
             for tc in delta.get("tool_calls") or []:
                 idx = tc.get("index", 0)
                 fn = tc.get("function") or {}
-                fn_name = fn.get("name") or ""
+                alias = fn.get("name") or ""
+                namespace, fn_name = namespaces.get(alias, (None, alias))
                 fn_args = fn.get("arguments") or ""
                 call_id = tc.get("id") or ""
                 if idx not in tool_calls_map:
                     out_idx = len(outputs)
                     outputs.append(None)
                     c_id = call_id or _new_id("call_")
-                    is_custom = bool(fn_name) and fn_name in custom_names
+                    is_custom = alias in custom_names
                     entry = {
                         "output_index": out_idx,
                         "id": c_id,
                         "name": fn_name,
-                        "arguments": fn_args,
+                        "arguments": "",
                         "custom": is_custom,
+                        "namespace": namespace,
                         "item_id": _new_id("ctc_" if is_custom else "fc_"),
                     }
                     tool_calls_map[idx] = entry
                     item = {"id": entry["item_id"], "status": "in_progress",
                             "call_id": c_id, "name": fn_name}
+                    if namespace:
+                        item["namespace"] = namespace
                     if is_custom:
                         item["type"] = "custom_tool_call"
                         item["input"] = ""
@@ -8916,23 +9137,16 @@ def stream_responses_events(inner_lines, model, holder):
                     entry = tool_calls_map[idx]
                     if fn_name and not entry["name"]:
                         entry["name"] = fn_name
-                        if fn_name in custom_names:
+                        entry["namespace"] = namespace
+                        if alias in custom_names:
                             entry["custom"] = True
-                    if fn_args:
-                        entry["arguments"] += fn_args
-                        if entry.get("custom"):
-                            yield ev("response.custom_tool_call_input.delta", {
-                                "output_index": entry["output_index"],
-                                "item_id": entry["item_id"],
-                                "call_id": entry["id"],
-                                "delta": fn_args,
-                            })
-                        else:
-                            yield ev("response.function_call_arguments.delta", {
-                                "output_index": entry["output_index"],
-                                "call_id": entry["id"],
-                                "delta": fn_args,
-                            })
+                if fn_args:
+                    entry["arguments"] += fn_args
+                    if not entry.get("custom"):
+                        yield ev("response.function_call_arguments.delta", {
+                            "output_index": entry["output_index"], "item_id": entry["item_id"],
+                            "call_id": entry["id"], "delta": fn_args,
+                        })
             piece = delta.get("content")
             if piece:
                 if msg_index is None:
@@ -9059,11 +9273,18 @@ def stream_responses_events(inner_lines, model, holder):
     for idx in sorted(tool_calls_map.keys()):
         entry = tool_calls_map[idx]
         if entry.get("custom"):
+            # The upstream fragments contain a JSON wrapper. Clients expect the raw text.
+            raw_input = _unwrap_custom_input(entry["arguments"])
+            if raw_input:
+                yield ev("response.custom_tool_call_input.delta", {
+                    "output_index": entry["output_index"], "item_id": entry["item_id"],
+                    "call_id": entry["id"], "delta": raw_input,
+                })
             yield ev("response.custom_tool_call_input.done", {
                 "output_index": entry["output_index"],
                 "item_id": entry["item_id"],
                 "call_id": entry["id"],
-                "input": _unwrap_custom_input(entry["arguments"]),
+                "input": raw_input,
             })
             fc_item = {
                 "id": entry["item_id"],
@@ -9071,12 +9292,12 @@ def stream_responses_events(inner_lines, model, holder):
                 "status": "completed",
                 "call_id": entry["id"],
                 "name": entry["name"],
-                "input": _unwrap_custom_input(entry["arguments"]),
+                "input": raw_input,
             }
         else:
             yield ev("response.function_call_arguments.done", {
-                "output_index": entry["output_index"],
-                "call_id": entry["id"],
+                "output_index": entry["output_index"], "item_id": entry["item_id"],
+                "name": entry["name"], "call_id": entry["id"],
                 "arguments": entry["arguments"],
             })
             fc_item = {
@@ -9087,6 +9308,8 @@ def stream_responses_events(inner_lines, model, holder):
                 "name": entry["name"],
                 "arguments": entry["arguments"],
             }
+        if entry.get("namespace"):
+            fc_item["namespace"] = entry["namespace"]
         outputs[entry["output_index"]] = fc_item
         yield ev("response.output_item.done",
                  {"output_index": entry["output_index"], "item": fc_item})
@@ -9177,13 +9400,13 @@ def stream_responses_events(inner_lines, model, holder):
                 "item": dict(fc_item, status="in_progress", arguments=""),
             })
             yield ev("response.function_call_arguments.delta", {
-                "output_index": out_idx,
+                "output_index": out_idx, "item_id": fc_item["id"],
                 "call_id": fc_item["call_id"],
                 "delta": fc_item["arguments"],
             })
             yield ev("response.function_call_arguments.done", {
-                "output_index": out_idx,
-                "call_id": fc_item["call_id"],
+                "output_index": out_idx, "item_id": fc_item["id"],
+                "name": fc_item["name"], "call_id": fc_item["call_id"],
                 "arguments": fc_item["arguments"],
             })
             yield ev("response.output_item.done",
@@ -9223,7 +9446,7 @@ def stream_responses_events(inner_lines, model, holder):
     final = resp_obj(status)
     if finish == "length":
         final["incomplete_details"] = {"reason": "max_output_tokens"}
-    yield ev("response.completed", {"response": final})
+    yield ev("response." + status, {"response": final})
 
 
 def _responses_failed_frame(holder, code, message):
@@ -9376,6 +9599,13 @@ class Handler(BaseHTTPRequestHandler):
         self._json(code, {"error": {"message": message, "type": err_type,
                                     "code": code}})
 
+    def _terminal_provider_error(self, exc, model, started):
+        record_error(model, exc.status, exc.detail,
+                     elapsed_ms=int((time.time() - started) * 1000))
+        msg, kind = _upstream_status_message(exc)
+        return self._json(exc.status, {"error": {"message": msg, "type": kind,
+                                                  "code": exc.provider_code}})
+
     def _quota_error(self, exc):
         """账号护栏拦截 -> HTTP 429（quota_exceeded，中文原因）。
 
@@ -9519,7 +9749,7 @@ class Handler(BaseHTTPRequestHandler):
     def _key_quota_error(self):
         """P1-5：每 Key 当日请求/Token 配额（0 = 不限制）。
 
-        只读本地 usage 行（10s 缓存），不触发上游；面板会话/未带 key 不受限。
+        只读本地 usage 行；配额决策禁用看板 TTL 缓存，不触发上游。
         当前请求尚未记账，因此 used >= limit 就拒绝。
         """
         entry = getattr(self, "key_entry", None) or {}
@@ -9532,7 +9762,7 @@ class Handler(BaseHTTPRequestHandler):
             return ""
         used_req = used_tok = 0
         try:
-            for row in usage_by_key(range="today"):
+            for row in usage_by_key(ttl=0, range="today"):
                 if row.get("key_id") == kid:
                     used_req = int(row.get("requests") or 0)
                     used_tok = int(row.get("total_tokens") or 0)
@@ -9571,7 +9801,7 @@ class Handler(BaseHTTPRequestHandler):
             target = detect_model_realm(fallback) or realm
         return fallback, target, reason
 
-    def _model_precheck(self, model, realm):
+    def _model_precheck(self, model, realm, aliases=()):
         """模型级前置拒绝（统一落点，全部在 open_upstream 之前）。
 
         顺序：跨区错配[既有] -> 全局封禁[P1-4] -> Key 白名单[P1-4]。
@@ -9583,9 +9813,13 @@ class Handler(BaseHTTPRequestHandler):
         if quota_error:
             self._precheck_status = 429
             return quota_error
-        return (self._cross_realm_error(model, realm)
-                or self._banned_model_error(model)
-                or self._key_model_error(model))
+        # A model ban applies to equivalent names, but the Key allowlist
+        # continues to match only the client-supplied identifier.
+        for name in (model, *aliases):
+            blocked = self._cross_realm_error(name, realm) or self._banned_model_error(name)
+            if blocked:
+                return blocked
+        return self._key_model_error(model)
 
     def _request_realm(self, explicit=None):
         """Pick the upstream exit for this request.
@@ -9600,7 +9834,8 @@ class Handler(BaseHTTPRequestHandler):
         bound = self._key_realm()
         if bound:
             return bound
-        header = self.headers.get("X-Realm")
+        headers = getattr(self, "headers", None)
+        header = headers.get("X-Realm") if headers is not None else None
         if header:
             return header
         try:
@@ -9677,7 +9912,9 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path.startswith("/diag"):
             return True
-        if path in ("/models/available", "/settings/model-context"):
+        if path in ("/models/available", "/settings/model-context", "/models/discovery",
+                    "/models/discover", "/models/health", "/models/probe",
+                    "/models/probe/status"):
             return True
         if path.startswith("/admin") or path.startswith("/pricing"):
             return True
@@ -9839,8 +10076,15 @@ class Handler(BaseHTTPRequestHandler):
                 "messages": [{"role": "user", "content": "hi"}]},
                 target_realm=acc_realm(account))
             with response:
-                obj = aggregate_stream(response, model, None)
+                try:
+                    aggregate_stream(response, model, None)
+                except ProviderRisk as exc:
+                    _note_provider_risk(used, exc, model)
+                    raise
             return {"ok": True, "model": model, "elapsed_ms": int((time.time()-started)*1000)}
+        except TerminalProviderError as exc:
+            return {"ok": False, "model": model, "status": exc.status,
+                    "code": exc.provider_code, "error": exc.detail}
         except Exception as error:
             detail = str(error)
             return {"ok": False, "model": model, "error": detail[:300]}
@@ -9932,6 +10176,7 @@ class Handler(BaseHTTPRequestHandler):
         # 会带回上一次 chat 的残留值 —— 那会让面板把「上一次的出口」当成「本次的」。
         self.realm_used = ""
         self.realm_reason = ""
+        self.key_entry = None
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -10082,18 +10327,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/models/discovery":
             if not self._authorized():
                 return
-            docs = {}
-            for realm in ("cn", "intl"):
-                doc = load_discovery(realm)
-                docs[realm] = {
-                    "at": doc.get("at") or 0,
-                    "source": doc.get("source") or "",
-                    "count": doc.get("count") or 0,
-                    "added": doc.get("added") or [],
-                    "removed": doc.get("removed") or [],
-                    "age_seconds": int(time.time() - float(doc.get("at") or 0))
-                    if doc.get("at") else None,
-                }
+            with _lock:
+                docs = {realm: dict(_CATALOG_DISCOVERY_STATUS.get(realm, {}))
+                        for realm in ("cn", "intl")}
+            for realm, doc in docs.items():
+                doc["count"] = len(fetch_models(realm))
+                doc.setdefault("source", "snapshot")
+                doc["age_seconds"] = int(time.time() - doc["at"]) if doc.get("at") else None
             return self._json(200, {"realms": docs,
                                     "probe": model_health_summary(),
                                     "job": probe_state()})
@@ -10111,43 +10351,39 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/v1/models", "/models", "/models/available", "/admin/models"):
             if not self._authorized():
                 return
-            req_realm = self._request_realm() or CURRENT_REALM
-            try:
-                entries = fetch_models(realm=req_realm)
-            except Exception as exc:
-                return self._error(502, str(exc))
-            merge = str((query.get("merge_realms") or [""])[0]).lower() in (
-                "1", "true", "yes", "on")
+            req_realm = trae_realm(self._request_realm() or CURRENT_REALM)
+            truthy = ("1", "true", "yes", "on")
+            diagnostics = (path in ("/models/available", "/admin/models") or
+                           (query.get("include_unavailable") or [""])[0].lower() in truthy)
+            if diagnostics and not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error")
+            merge = (not self._key_realm() and
+                     (query.get("merge_realms") or [""])[0].lower() in truthy)
+            realms = (req_realm, "intl" if req_realm == "cn" else "cn") if merge else (req_realm,)
+            all_data, sources = [], {}
+            for region in realms:
+                if diagnostics:
+                    rows, sources[region] = fetch_model_diagnostics(region)
+                else:
+                    rows, sources[region] = fetch_models(realm=region), trae_catalog.snapshot_source(region)
+                for mid, meta in rows:
+                    item = model_entry(mid, meta, realm=region)
+                    if (self._key_model_error(item["id"]) or self._banned_model_error(item["id"])
+                            or self._banned_model_error(mid)):
+                        continue
+                    all_data.append(item)
+            qoder_rows = self._qoder_visible_models("all" if merge else req_realm)
+            all_data.extend(qoder_rows)
+            data = dedupe_model_entries(filter_visible_models(all_data, diagnostics))
+            body = {"object": "list", "data": data, "realm": "all" if merge else req_realm,
+                    "count": len(data), "qoder_count": len(qoder_rows),
+                    "available_count": sum(m.get("available") is True for m in data),
+                    "catalog_source": sources if merge else sources[req_realm]}
+            if diagnostics:
+                body.update(all_count=len(all_data), hidden_count=len(all_data) - len(data))
             if merge:
-                # #26 步4：两区并集（**opt-in**）。默认必须保持单区视图 ——
-                # 否则 _verify_models 与既有客户端会看到「多出来的」别区模型。
-                merged = fetch_models_merged()
-                data = [model_entry(mid, meta, realm=r)
-                        for mid, meta, r in merged]
-                return self._json(200, {
-                    "object": "list", "data": data,
-                    "realm": "all", "merged": True,
-                    "count": len(data),
-                    "available_count": sum(1 for m in data
-                                           if m.get("available") is True),
-                    "realms": ["cn", "intl"]})
-            data = [model_entry(mid, meta, realm=req_realm)
-                    for mid, meta in entries]
-            try:
-                try:
-                    catalog_source = trae_catalog.available_source(req_realm)
-                except Exception:
-                    catalog_source = trae_catalog.snapshot_source(req_realm)
-            except Exception as exc:   # 只读探针：失败也不能拖垮模型列表
-                catalog_source = "unknown"
-                log("catalog source probe failed: %s" % exc, level="WARN")
-            return self._json(200, {
-                "object": "list", "data": data,
-                "realm": req_realm or CURRENT_REALM,
-                "count": len(data),
-                "available_count": sum(1 for m in data
-                                       if m.get("available") is True),
-                "catalog_source": catalog_source})
+                body.update(merged=True, realms=list(realms))
+            return self._json(200, body)
         if path in ("/usage", "/v1/usage"):
             if not self._authorized():
                 return
@@ -10680,48 +10916,195 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "token": token})
         return self._error(404, "not found", "invalid_request_error")
 
+    def _qoder_visible_models(self, realm):
+        if self._key_realm() == "intl" or realm == "intl":
+            return []
+        return [row for row in qoder_model_entries()
+                if not self._banned_model_error(row["id"])
+                and not self._key_model_error(row["id"])]
+
+    def _handle_qoder_chat(self, payload, model_key):
+        """Explicit, policy-checked Chat-only provider, without consumer fallback."""
+        model = QODER_PREFIX + model_key
+        started = time.monotonic()
+        request_id = uuid.uuid4().hex
+        want_stream = bool(payload.get("stream"))
+        iterator = None
+        begun = False
+        ctx = dict(account="qoder", key_id=self._key_id_for_usage(),
+                   request_id=request_id, stream=want_stream,
+                   provider="qoder", realm="cn")
+        try:
+            realm = self._request_realm() or "cn"
+            blocked = self._model_precheck(model, realm)
+            if blocked:
+                status = int(getattr(self, "_precheck_status", 400))
+                return self._error(status, blocked, "quota_exceeded" if status == 429 else "invalid_request_error")
+            if not model_key or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", model_key):
+                return self._error(400, "Use a canonical qoder/<model-key> id", "invalid_request_error")
+            messages = payload.get("messages")
+            if not isinstance(messages, list) or not messages or any(not isinstance(m, dict) for m in messages):
+                return self._error(400, "messages must be a non-empty array of objects", "invalid_request_error")
+            if payload.get("tool_choice") not in (None, "auto"):
+                return self._error(400, "Qoder supports tool_choice=auto only", "unsupported_parameter")
+            # Local settings are keyed by the canonical id, not an overlapping Trae alias.
+            enforce_model_context(payload, model, "cn")
+            if not qoder_enabled():
+                return self._error(503, "Qoder is disabled or credentials are not configured", "provider_unavailable")
+            rows = trae_qoder.model_list()
+            meta = next((row for row in rows if row.get("key") == model_key), None)
+            if meta is None:
+                return self._error(400, "Unknown Qoder model key", "invalid_request_error")
+            if meta.get("enabled") is False or meta.get("available") is False:
+                return self._error(400, "Qoder model is not available", "invalid_request_error")
+            request = {
+                "max_tokens": payload.get("max_tokens") or payload.get("max_completion_tokens"),
+                "enable_thinking": payload.get("enable_thinking") is True or payload.get("reasoning_effort") not in (None, "", "none", "off"),
+                "reasoning_effort": payload.get("reasoning_effort"),
+                "session_id": payload.get("session_id") or payload.get("user"),
+                "tools": payload.get("tools"),
+            }
+            self.realm_used = "cn"
+            self.realm_reason = "provider:qoder"
+            if not want_stream:
+                result = trae_qoder.complete_chat(model_key, messages, request)
+                result["id"] = "chatcmpl-qoder-" + request_id
+                result["model"] = model
+                self._json(200, result)
+                record_usage(model, result.get("usage"), elapsed_ms=int((time.monotonic()-started)*1000), **ctx)
+                return
+            iterator = iter(trae_qoder.stream_chat(model_key, messages, request))
+            # Opening/first-frame errors retain their HTTP status, before SSE headers.
+            first = next(iterator)
+            self._sse_begin()
+            begun = True
+            usage = None
+            finished = False
+            chunk = first
+            while True:
+                if not isinstance(chunk, dict):
+                    raise ValueError("invalid provider chunk")
+                if chunk.get("usage") is not None:
+                    usage = chunk["usage"]
+                finished = finished or any(c.get("finish_reason") for c in chunk.get("choices") or [])
+                frame = dict(chunk, id="chatcmpl-qoder-"+request_id, model=model)
+                self._sse_write(("data: "+json.dumps(frame, ensure_ascii=False)+"\n\n").encode("utf-8"))
+                try:
+                    chunk = next(iterator)
+                except StopIteration:
+                    break
+            if not finished:
+                raise ValueError("incomplete provider stream")
+            self._sse_write(b"data: [DONE]\n\n")
+            self._sse_end()
+            record_usage(model, usage, elapsed_ms=int((time.monotonic()-started)*1000), **ctx)
+        except Exception as exc:
+            if isinstance(exc, UpstreamStatus):
+                status, message, kind = exc.status, exc.detail, "invalid_request_error"
+            elif isinstance(exc, trae_qoder.QoderError):
+                status = getattr(exc, "status", 502)
+                status = status if isinstance(status, int) and 400 <= status <= 599 else 502
+                # Do not trust arbitrary exception bodies from upstream frames.
+                message, kind = "Qoder upstream request failed", "upstream_error"
+            elif isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                status, message, kind = 499, "Client disconnected", "client_disconnected"
+            else:
+                status, message, kind = 502, "Qoder upstream request failed", "upstream_error"
+            record_error(model, status, message, elapsed_ms=int((time.monotonic()-started)*1000), **ctx)
+            if status == 499:
+                self.close_connection = True
+                return
+            if not begun:
+                return self._error(status, message, kind)
+            try:
+                self._sse_write(("data: "+json.dumps({"error":{"message":message,"type":kind,"code":status}})+"\n\n").encode("utf-8"))
+                self._sse_write(b"data: [DONE]\n\n")
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            finally:
+                self._sse_end()
+        finally:
+            if iterator is not None and hasattr(iterator, "close"):
+                try:
+                    iterator.close()
+                except Exception:
+                    pass
+
     def _handle_agent_solo(self, payload):
         model = str(payload.get("model") or "deepseek-v4.1-flash")
-        # 上游 v1.5/1.6 加了模型前置校验与本地上下文预算，保留；
-        # 本仓另外补了「会话粘性选号」和「真流式 + 记账」，两者合并。
-        blocked = self._model_precheck(model, "cn")
+        # SOLO is a CN transport: every SOLO model is CN-only, not just the two
+        # agent-only ones. Honor an explicit/key-bound realm consistently with
+        # the raw Chat path and /v1/responses instead of silently using CN.
+        solo_key = _routed_solo_key(model)
+        names = [solo_key] if solo_key else []
+        if solo_key:
+            names.extend(trae_catalog.aliases_for(solo_key, "cn"))
+        aliases = tuple(name for name in dict.fromkeys(names) if name and name != model)
+        realm = self._effective_realm(model)
+        blocked = self._model_precheck(model, trae_realm(realm), aliases=aliases)
         if blocked:
             return self._error(getattr(self, "_precheck_status", 400), blocked, "invalid_request_error")
         try:
             enforce_model_context(payload, model, "cn")
+            if solo_key and solo_key != model:
+                enforce_model_context(payload, solo_key, "cn")
         except UpstreamStatus as exc:
             return self._error(exc.status, exc.detail, "invalid_request_error")
-        t_start = time.time()
-        fp = prompt_fingerprint(payload.get("messages"))
-        request_id = uuid.uuid4().hex
-        # 选号要和经典通道一致：会话粘性优先。经典链路在 open_upstream() 里会
-        # 先 extract_session_key() 再退化为 derive_affinity_key(前两条消息)；
-        # 这条 SOLO 分支最初只传 realm，等于关掉粘性 —— 池子里等权轮转时，
-        # 同一段对话会逐轮换号（实测 70 轮对话 acct 交替 70 次）。
-        session_key = (extract_session_key(self.headers, payload)
+        # 会话粘性：与经典通道一致，同一对话固定同一账号（本地面板定制保留）。
+        session_key = (extract_session_key(getattr(self, "headers", None) or {}, payload)
                        or derive_affinity_key(payload.get("messages")))
         account = POOL.pick(realm="cn", session_key=session_key) if POOL else None
         if not account:
-            # 不再回退到「池子里第一个 CN 号」：那会绕过 enabled/冷却/并发闸门，
-            # 把请求打到已停用或已饱和的账号上（上游 v1.5 的回归用例专门盯这点）。
             return self._error(503, "no CN account available", "server_error")
-        self.realm_used = "cn"
-        if payload.get("stream"):
-            return self._handle_agent_solo_stream(account, model, payload,
-                                                  t_start, fp, request_id)
+        started = time.monotonic()
+        request_id = uuid.uuid4().hex
         try:
             result = trae_solo_chat(account, {**payload, "model": model})
+        except (SoloRequestError, SoloImageError) as exc:
+            return self._error(400, str(exc), "invalid_request_error")
+        except TerminalProviderError as exc:
+            # 4008 quota / 4015/4019 risk keep their business code and HTTP class
+            # instead of being flattened into a generic 502.
+            record_error(model, exc.status, exc.detail,
+                         elapsed_ms=int((time.monotonic()-started)*1000))
+            msg, kind = _upstream_status_message(exc)
+            return self._json(exc.status, {"error": {
+                "message": msg, "type": kind, "code": exc.provider_code}})
         except Exception as exc:
             record_error(model, 502, str(exc)[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
-                         request_id=request_id)
+                         elapsed_ms=int((time.monotonic()-started)*1000))
             return self._error(502, "Trae SOLO upstream failed: %s" % exc, "upstream_error")
-        wall = int((time.time() - t_start) * 1000)
-        record_usage(model, result.get("usage"), stream=False, elapsed_ms=wall,
-                     fp=fp, account=getattr(account, "uid", "") or "",
-                     key_id=self._key_id_for_usage(), realm_reason="",
-                     request_id=request_id)
+        record_usage(model, result.get("usage"), stream=bool(payload.get("stream")),
+                     elapsed_ms=int((time.monotonic()-started)*1000),
+                     account=account.uid, key_id=self._key_id_for_usage(),
+                     fp=prompt_fingerprint(payload.get("messages")), request_id=request_id)
         tool_calls = result.get("tool_calls") or []
+        if payload.get("stream"):
+            self._sse_begin()
+            cid = "chatcmpl-" + uuid.uuid4().hex
+            delta = {"role": "assistant", "content": result["content"] or None}
+            if tool_calls:
+                delta["tool_calls"] = [
+                    {"index": i, "id": call["id"], "type": "function",
+                     "function": {"name": call["function"]["name"],
+                                  "arguments": call["function"]["arguments"]}}
+                    for i, call in enumerate(tool_calls)]
+            chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()), "model": model,
+                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+            self._sse_write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode("utf-8"))
+            done = {**chunk, "choices": [{"index": 0, "delta": {},
+                                           "finish_reason": result["finish_reason"]}]}
+            self._sse_write(("data: " + json.dumps(done, ensure_ascii=False) + "\n\n").encode("utf-8"))
+            # Report provider usage separately after the finish chunk. No usage
+            # chunk when the provider did not report counts.
+            usage = result.get("usage")
+            if isinstance(usage, dict) and usage:
+                uframe = {**done, "choices": [], "usage": usage}
+                self._sse_write(("data: " + json.dumps(uframe, ensure_ascii=False)
+                                 + "\n\n").encode("utf-8"))
+            self._sse_write(b"data: [DONE]\n\n")
+            self._sse_end()
+            return
         message = {"role": "assistant", "content": result["content"] or None,
                    "reasoning_content": result["reasoning"]}
         if tool_calls:
@@ -10738,143 +11121,6 @@ class Handler(BaseHTTPRequestHandler):
             "choices": [{"index": 0, "message": message, "finish_reason": result["finish_reason"]}],
             "usage": result["usage"] or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         })
-
-    def _handle_agent_solo_stream(self, account, model, payload, t_start, fp,
-                                  request_id=None):
-        """SOLO 通道的真流式：上游每一帧立刻转成 OpenAI chunk 写出去。
-
-        修的两个问题（旧实现把整段收完再一次性 emit）：
-          1. 客户端看不到增量输出（"没有流式输出"）；
-          2. usage 从来不进流，于是客户端（DSH 等）记到 0 token。
-        收尾统一补一个 `choices: []` + `usage` 的帧（OpenAI include_usage 形态），
-        再补 finish_reason 帧 + [DONE]。
-        """
-        cid = "chatcmpl-" + uuid.uuid4().hex
-        created = int(time.time())
-
-        def _frame(delta, finish_reason=None, usage=None):
-            obj = {"id": cid, "object": "chat.completion.chunk",
-                   "created": created, "model": model, "choices": []}
-            if delta is not None:
-                obj["choices"] = [{"index": 0, "delta": delta,
-                                   "finish_reason": finish_reason}]
-            if usage:
-                obj["usage"] = usage
-            return ("data: " + json.dumps(obj, ensure_ascii=False)
-                    + "\n\n").encode("utf-8")
-
-        holder = {"usage": None, "finish": "stop", "calls": False,
-                  "first_at": None}
-
-        # 先向上游要第一帧，再开 SSE：SSE 一旦写下响应头，状态码就锁成 200，
-        # 上游连不上/立刻报错时客户端只会看到 200 + 半截流，拿不到 502。
-        # 真流式的代价是不能"先收完再判"，所以用「拉第一帧」做探针：
-        # 首帧之前的失败照旧走 502 JSON，之后的失败只能在流里报错。
-        upstream = trae_solo_stream(account, {**payload, "model": model})
-        try:
-            first = next(upstream)
-        except StopIteration:
-            first = None
-        except Exception as exc:
-            record_error(model, 502, str(exc)[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
-                         request_id=request_id)
-            return self._error(502, "Trae SOLO upstream failed: %s" % exc,
-                               "upstream_error")
-        if first is None:
-            record_error(model, 502, "solo returned empty stream",
-                         elapsed_ms=int((time.time() - t_start) * 1000),
-                         request_id=request_id)
-            return self._error(502, "Trae SOLO upstream returned empty stream",
-                               "upstream_error")
-
-        def _frames():
-            yield _frame({"role": "assistant", "content": ""})
-            for kind, value in _chain_first(first, upstream):
-                if kind == "text":
-                    if holder["first_at"] is None:
-                        holder["first_at"] = time.time()
-                    yield _frame({"content": value})
-                elif kind == "reasoning":
-                    if holder["first_at"] is None:
-                        holder["first_at"] = time.time()
-                    yield _frame({"reasoning_content": value})
-                elif kind == "tool_calls":
-                    deltas = []
-                    for call in value:
-                        if not isinstance(call, dict):
-                            continue
-                        fn = call.get("function_call")
-                        fn = fn if isinstance(fn, dict) else {}
-                        try:
-                            index = int(call.get("index") or 0)
-                        except (TypeError, ValueError):
-                            index = 0
-                        delta = {"index": index, "type": "function",
-                                 "function": {}}
-                        if call.get("id"):
-                            delta["id"] = str(call["id"])
-                        if fn.get("name"):
-                            delta["function"]["name"] = str(fn["name"])
-                        frag = fn.get("arguments")
-                        if isinstance(frag, str) and frag:
-                            delta["function"]["arguments"] = frag
-                        deltas.append(delta)
-                    if deltas:
-                        holder["calls"] = True
-                        yield _frame({"tool_calls": deltas})
-                elif kind == "usage":
-                    holder["usage"] = value
-                elif kind == "finish":
-                    holder["finish"] = value
-
-        self._sse_begin()
-        aborted = False
-        try:
-            for chunk in sse_with_heartbeat(_frames(), self._sse_write):
-                self._sse_write(chunk)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            # 客户端断开：上游已产出的部分照常记账，不再写流
-            aborted = True
-        except Exception as exc:
-            record_error(model, 502, str(exc),
-                         elapsed_ms=int((time.time() - t_start) * 1000),
-                         request_id=request_id)
-            try:
-                self._sse_write(_frame(
-                    {"content": "\n\n[网关错误] " + str(exc)[:300]}))
-            except Exception:
-                pass
-        usage = holder.get("usage")
-        finish = holder.get("finish") or "stop"
-        if holder["calls"]:
-            finish = "tool_calls"
-        elif finish not in ("stop", "length", "content_filter"):
-            finish = "stop"
-        # 先记账再发收尾帧：客户端看到 [DONE] 就返回了，若记账还在后面，
-        # 面板/`/usage` 可能比客户端晚一拍才看到这次请求（测试里表现为偶发
-        # 「行还没落盘」）。记账不依赖 SSE 写出结果，放前面没有副作用。
-        wall = int((time.time() - t_start) * 1000)
-        first_at = holder["first_at"]
-        ttft = int((first_at - t_start) * 1000) if first_at else None
-        record_usage(model, usage, stream=True, elapsed_ms=wall, ttft_ms=ttft,
-                     gen_ms=(wall - ttft) if ttft is not None else None,
-                     fp=fp, account=getattr(account, "uid", "") or "",
-                     key_id=self._key_id_for_usage(), realm_reason="",
-                     request_id=request_id)
-        if not aborted:
-            if usage:
-                try:
-                    self._sse_write(_frame(None, usage=usage))
-                except Exception:
-                    pass
-            try:
-                self._sse_write(_frame({}, finish_reason=finish))
-                self._sse_write(b"data: [DONE]\n\n")
-            except Exception:
-                pass
-        self._sse_end()
-
 
     def _handle_agent_ui(self, payload):
         """Run a client_catalog Agent model through the local Trae CN UI bridge.
@@ -10981,12 +11227,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not target:
                     return self._json(200, {"ok": False,
                                             "msg": "未找到指定的账号"})
-                targets = [target]
+                targets = [target] if trae_tasks.checkin_enabled(target) else []
             else:
                 # 不再按区域过滤：签到能力运行时探测，接口不存在的账号会在
                 # 日志里给出明确原因（历史问题：国际版点签到完全没反应）。
-                targets = [a for a in POOL.accounts
-                           if a.enabled and a.access_token]
+                targets = [a for a in POOL.accounts if trae_tasks.checkin_enabled(a)]
             if not targets:
                 return self._json(200, {"ok": False, "msg": "未找到可用账号（账号已禁用或缺少凭证）"})
             res = trae_tasks.run_batch_checkin(targets, gap=1.0)
@@ -11055,9 +11300,10 @@ class Handler(BaseHTTPRequestHandler):
             for account in targets:
                 if account is None:
                     continue
-                if not account.enabled or not account.access_token:
-                    continue            # 跳过的账号不占用防风控等待
-                if last_at is not None:
+                if not trae_tasks.checkin_enabled(account):
+                    continue            # 跳过的账号不占用等待
+                checkin_supported = getattr(account, "realm", "cn") == "cn"
+                if checkin_supported and last_at is not None:
                     # 账号之间保持 >= CHECKIN_MIN_GAP（与 trae_tasks.py 声明的
                     # >=1.0s 一致）；try/finally 让失败路径同样计时间隔。
                     idle = CHECKIN_MIN_GAP - (time.time() - last_at)
@@ -11067,7 +11313,8 @@ class Handler(BaseHTTPRequestHandler):
                     res = trae_tasks.run_checkin(account, gap=CHECKIN_MIN_GAP,
                                                   only_daily=True)
                 finally:
-                    last_at = time.time()
+                    if checkin_supported:
+                        last_at = time.time()
                 results.append({
                     "uid": account.uid,
                     "nickname": account_label(account),
@@ -11142,7 +11389,11 @@ class Handler(BaseHTTPRequestHandler):
             pat = payload.get("refresh_token") or payload.get("refreshToken") or payload.get("pat") or ""
             realm = payload.get("realm") or CURRENT_REALM
             if realm not in ("intl", "cn"):
-                realm = "cn"
+                return self._error(400, "refreshToken import requires a personal-account realm (cn or intl)", "invalid_request_error")
+            try:
+                trae_accounts.ensure_personal_account(payload)
+            except Exception as exc:
+                return self._error(400, str(exc), "unsupported_enterprise_account")
             # 账号域重构中：新方法 add_from_refresh 优先，旧 import_pat 兜底，
             # 两者都缺时明确 501（而不是 500 堆栈）。
             add = getattr(POOL, "add_from_refresh", None) or \
@@ -11245,7 +11496,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 resp, acc, _ = open_upstream(test_payload, target_realm=acc_realm(account))
                 with resp:
-                    chat_obj = aggregate_stream(resp, test_model, None)
+                    try:
+                        chat_obj = aggregate_stream(resp, test_model, None)
+                    except ProviderRisk as exc:
+                        _note_provider_risk(acc, exc, test_model)
+                        raise
                 wall_ms = int((time.time() - t0) * 1000)
                 choices = chat_obj.get("choices") or []
                 msg = (choices[0].get("message") or {}) if choices else {}
@@ -11260,6 +11515,11 @@ class Handler(BaseHTTPRequestHandler):
                                         "model": test_model,
                                         "elapsed_ms": wall_ms,
                                         "reply": reply_text})
+            except TerminalProviderError as exc:
+                return self._json(200, {"ok": False, "uid": account.uid,
+                                        "status": exc.status, "code": exc.provider_code,
+                                        "error": exc.detail,
+                                        "elapsed_ms": int((time.time() - t0) * 1000)})
             except RateLimited as exc:
                 wall_ms = int((time.time() - t0) * 1000)
                 return self._json(200, {"ok": False, "uid": account.uid,
@@ -11414,6 +11674,8 @@ class Handler(BaseHTTPRequestHandler):
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
             holder["account"] = account
+        except TerminalProviderError as exc:
+            return self._terminal_provider_error(exc, model, t_start)
         except QuotaBlocked as exc:
             record_error(model, 429, exc.message[:200],
                          elapsed_ms=int((time.time() - t_start) * 1000))
@@ -11482,8 +11744,7 @@ class Handler(BaseHTTPRequestHandler):
                                                       session_key=session_key)
                     wall = int((time.time() - t_start) * 1000)
                     record_error(model, exc.status, exc.detail, elapsed_ms=wall)
-                    msg, _ = friendly_upstream_error(_to_int_status(exc.status),
-                                                     exc.detail)
+                    msg, _ = _upstream_status_message(exc)
                     log("anthropic upstream status %s: %s"
                         % (exc.status, msg[:200]), level="ERROR", tag="chat")
                     self._sse_write(trae_anthropic.anthropic_error_frame(msg))
@@ -11505,6 +11766,8 @@ class Handler(BaseHTTPRequestHandler):
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
                     holder, account)
+            except TerminalProviderError as exc:
+                return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
                 record_error(model, exc.status, exc.detail,
                              elapsed_ms=int((time.time() - t_start) * 1000))
@@ -11552,19 +11815,42 @@ class Handler(BaseHTTPRequestHandler):
                 chat_req["model"], req_realm, _why = deg
                 model = chat_req["model"]
                 self.degraded_from = "%s -> %s (%s)" % (_orig, model, _why)
-            blocked = self._model_precheck(chat_req.get("model"), req_realm)
+            solo_key = _routed_solo_key(model)
+            aliases = (solo_key, *trae_catalog.aliases_for(solo_key, "cn")) if solo_key else ()
+            blocked = self._model_precheck(chat_req.get("model"), req_realm, aliases)
             if blocked:
                 _st = int(getattr(self, "_precheck_status", 400) or 400)
                 return self._error(_st, blocked,
                                    "quota_exceeded" if _st == 429
                                    else "invalid_request_error")
-            upstream, account, _ = open_upstream(
+            opener = open_upstream
+            if solo_key and req_realm == "cn":
+                if payload.get("previous_response_id"):
+                    return self._error(400, "SOLO Responses requires conversation history in input; "
+                                       "previous_response_id is unsupported", "invalid_request_error")
+                tools, namespaces, custom_names = _solo_response_tools(
+                    payload.get("tools"), chat_req["messages"], payload.get("tool_choice"))
+                chat_req["tools"] = tools
+                holder.update(namespaces=namespaces, custom_names=custom_names,
+                              allowed_names=_tool_names_from_payload(chat_req))
+                normalize_tools(chat_req)
+                holder["solo_model"] = solo_key
+                opener = partial(open_upstream, solo_model=solo_key)
+            upstream, account, _ = opener(
                 chat_req, session_key=session_key, target_realm=req_realm,
                 usage_ctx=usage_ctx)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
             holder["account"] = account
+        except TerminalProviderError as exc:
+            return self._terminal_provider_error(exc, model, t_start)
+        except (SoloRequestError, SoloImageError) as exc:
+            return self._error(400, str(exc), "invalid_request_error")
+        except UpstreamStatus as exc:
+            status = _to_int_status(exc.status)
+            record_error(model, status, exc.detail, elapsed_ms=int((time.time() - t_start) * 1000))
+            return self._error(status, exc.detail, "invalid_request_error" if status == 400 else "upstream_error")
         except QuotaBlocked as exc:
             record_error(model, 429, exc.message[:200],
                          elapsed_ms=int((time.time() - t_start) * 1000))
@@ -11624,7 +11910,7 @@ class Handler(BaseHTTPRequestHandler):
                                     iter_inner_sse(cur, holder=holder),
                                     self._sse_write))
                             for frame in stream_responses_events(inner, model, holder):
-                                if first_ms is None:
+                                if first_ms is None and consumed["n"]:
                                     first_ms = int((time.time() - t_start) * 1000)
                                 self._sse_write(clean_responses_frame(frame))
                             break
@@ -11658,10 +11944,13 @@ class Handler(BaseHTTPRequestHandler):
                                     # 必须用转换后的 chat 请求体重开：原始
                                     # Responses 体的会话在 input 字段里，而
                                     # build_trae_body 只读 messages -> 空会话。
-                                    cur2, account, _ = open_upstream(
+                                    cur2, account, _ = opener(
                                         chat_req, session_key=session_key,
                                         target_realm=req_realm,
                                         usage_ctx=usage_ctx)
+                                except TerminalProviderError as terminal:
+                                    pump_exc = terminal
+                                    break
                                 except Exception as rex:
                                     log("responses reopen failed: %s"
                                         % str(rex)[:160], level="WARN")
@@ -11676,6 +11965,9 @@ class Handler(BaseHTTPRequestHandler):
                                 continue
                             pump_exc = exc
                             break
+                        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+                            pump_exc = UpstreamStatus(502, "upstream stream interrupted: %s" % exc)
+                            break
                 finally:
                     if cur is not upstream:
                         try:
@@ -11685,15 +11977,15 @@ class Handler(BaseHTTPRequestHandler):
                 if pump_exc is not None:
                     record_error(model, pump_exc.status, pump_exc.detail,
                                  elapsed_ms=int((time.time() - t_start) * 1000))
-                    msg, _ = friendly_upstream_error(
-                        _to_int_status(pump_exc.status), pump_exc.detail)
+                    msg, _ = _upstream_status_message(pump_exc)
                     log("responses upstream status %s: %s"
                         % (pump_exc.status, msg[:200]), level="ERROR",
                         tag="chat")
                     # Responses 协议靠终态事件收尾：只关流会让客户端一直等。
                     try:
-                        self._sse_write(_responses_failed_frame(
-                            holder, _to_int_status(pump_exc.status), msg))
+                        code = (pump_exc.provider_code if isinstance(pump_exc, TerminalProviderError)
+                                else _to_int_status(pump_exc.status))
+                        self._sse_write(_responses_failed_frame(holder, code, msg))
                     except Exception:
                         pass
                     self._sse_end()
@@ -11713,7 +12005,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account)
+                    holder, account, opener=opener)
+            except TerminalProviderError as exc:
+                return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
                 record_error(model, exc.status, exc.detail,
                              elapsed_ms=int((time.time() - t_start) * 1000))
@@ -11726,7 +12020,7 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000))
                 return self._error(502, "upstream stream error: %s" % exc)
             wall = int((time.time() - t_start) * 1000)
-            result = chat_to_response(chat_obj, model, custom_names)
+            result = chat_to_response(chat_obj, model, custom_names, holder.get("namespaces"))
             record_usage(model, chat_obj.get("usage"), stream=False,
                          elapsed_ms=wall, fp=fp, account=account.uid,
                          effort=usage_ctx.get("effort"),
@@ -11764,11 +12058,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self._payload_or_error()
             if body is None: return
             uid = str(body.get("uid") or "").strip()
-            val = bool(body.get("value"))
+            val = body.get("value")
+            if not isinstance(val, bool):
+                return self._error(400, "value must be a boolean", "invalid_request_error")
             acc = POOL.get(uid) if POOL else None
             if not acc: return self._error(404, "account not found")
             acc.checkin_when_disabled = val
-            if hasattr(acc, 'save'): acc.save(ACCOUNTS_DIR)
+            acc.save()
             return self._json(200, {"ok": True, "uid": uid, "checkinWhenDisabled": val})
         if path == "/credits/probe":
             return self._json(200, {"ok": True, "results": []})
@@ -11947,13 +12243,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         if is_account_route:
             return self._handle_accounts(path, payload)
+        if str(payload.get("model") or "").startswith(QODER_PREFIX) and path not in ("/v1/chat/completions", "/chat/completions"):
+            return self._error(400, "Qoder currently supports Chat Completions only", "unsupported_protocol")
         if path in ("/v1/responses", "/responses"):
             return self._handle_responses(payload)
         if path in ("/v1/messages", "/v1/messages/count_tokens"):
             return self._handle_anthropic(path, payload)
 
         # ---- Chat Completions 主链路 ----
-        if str(payload.get("model") or "") in SOLO_AGENT_MODELS:
+        # Qoder 优先判定：只接管显式带 `qoder/` 前缀的模型。
+        # 放在 SOLO 判定之前，否则 `qoder/gmodel` 会被当成未知的 Trae 模型。
+        _qoder_key = qoder_model_name(payload.get("model"))
+        if _qoder_key is not None:
+            return self._handle_qoder_chat(payload, _qoder_key)
+        model_name = str(payload.get("model") or "")
+        if _routed_solo_key(model_name):
             return self._handle_agent_solo(payload)
         normalize_tool_choice(payload)
         normalize_tools(payload)
@@ -11992,6 +12296,8 @@ class Handler(BaseHTTPRequestHandler):
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
+        except TerminalProviderError as exc:
+            return self._terminal_provider_error(exc, model, t_start)
         except QuotaBlocked as exc:
             record_error(model, 429, exc.message[:200],
                          elapsed_ms=int((time.time() - t_start) * 1000))
@@ -12079,6 +12385,9 @@ class Handler(BaseHTTPRequestHandler):
                                         payload, session_key=session_key,
                                         target_realm=req_realm,
                                         usage_ctx=usage_ctx)
+                                except TerminalProviderError as terminal:
+                                    pump_exc = terminal
+                                    break
                                 except Exception as rex:
                                     log("chat reopen failed: %s"
                                         % str(rex)[:160], level="WARN")
@@ -12103,11 +12412,11 @@ class Handler(BaseHTTPRequestHandler):
                     exc = pump_exc
                     wall = int((time.time() - t_start) * 1000)
                     record_error(model, exc.status, exc.detail, elapsed_ms=wall)
-                    msg, etype = friendly_upstream_error(
-                        _to_int_status(exc.status), exc.detail)
+                    msg, etype = _upstream_status_message(exc)
+                    code = exc.provider_code if isinstance(exc, TerminalProviderError) else exc.status
                     err = json.dumps({"error": {
                         "message": msg, "type": etype,
-                        "code": exc.status}}, ensure_ascii=False)
+                        "code": code}}, ensure_ascii=False)
                     try:
                         self._sse_write(("data: %s\n\n" % err).encode("utf-8"))
                         self._sse_write(b"data: [DONE]\n\n")
@@ -12137,6 +12446,8 @@ class Handler(BaseHTTPRequestHandler):
                 result, account = aggregate_with_envelope_retry(
                     upstream, payload, session_key, req_realm, model,
                     holder, account)
+            except TerminalProviderError as exc:
+                return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
                 record_error(model, exc.status, exc.detail,
                              elapsed_ms=int((time.time() - t_start) * 1000))
@@ -12218,36 +12529,26 @@ def main():
         USAGE_SUMMARY = os.path.join(USAGE_DIR, "usage-summary.json")
 
     # 拒绝启动第二份：Windows 上 SO_REUSEADDR 会让两个 socket 绑同一端口，
-    # 连接被静默分流，极难诊断。
-    try:
-        probe = urllib.request.urlopen(
-            "http://%s:%d/health"
-            % ("127.0.0.1" if args.host == "0.0.0.0" else args.host, args.port),
-            timeout=2)
-        existing = json.loads(probe.read().decode("utf-8"))
-    except Exception:
-        existing = None   # 没人应答 /health —— 让下面的 bind 决定
-    if isinstance(existing, dict):
-        # 只有我们的 /health 带账号池字段（"accounts"）。其它服务可能占用
-        # 同端口也应答 /health JSON（例如 wb-proxy / mimo-api-proxy）。
-        foreign = existing.get("service") not in (None, "trae2api-hub") \
-            or "accounts" not in existing
-        if foreign:
-            who = existing.get("service") or "an unknown HTTP service"
-            print()
-            print("  [ERROR] port %d is already taken by another program: %s"
-                  % (args.port, who))
-            print("          trae2api itself is NOT running - nothing was "
-                  "started.")
-            print()
-            print("  Fix: start trae2api-hub on a different port, e.g.")
-            print("          %s %d" % (START_SCRIPT, args.port + 1))
-            print("          python trae_proxy.py --port %d" % (args.port + 1))
-            print()
-            for cmd in port_owner_hint(args.port):
-                print("  Check who owns the port:  %s" % cmd)
-            print()
-            raise SystemExit(1)
+    # 连接被静默分流，极难诊断。探测只认本网关的 /health：同机其它反代
+    # （wb-proxy / mimo-api-proxy）也带 accounts 字段，不能当作“已在运行”。
+    state, existing = probe_existing_gateway(args.host, args.port)
+    if state == "foreign":
+        existing = existing or {}
+        who = existing.get("service") or "an unknown HTTP service"
+        print()
+        print("  [ERROR] port %d is already taken by another program: %s"
+              % (args.port, who))
+        print("          trae2api itself is NOT running - nothing was started.")
+        print()
+        print("  Fix: stop that program, or start trae2api-hub elsewhere:")
+        print("          %s %d" % (START_SCRIPT, args.port + 1))
+        print("          python trae_proxy.py --port %d" % (args.port + 1))
+        print()
+        for cmd in port_owner_hint(args.port):
+            print("  Check who owns the port:  %s" % cmd)
+        print()
+        raise SystemExit(1)
+    if state == "self":
         print()
         print("  [已有一个反代在 %d 端口运行，无需重复启动]" % args.port)
         print("  账号: %s @ %s" % (existing.get("uid", "?"),
@@ -12423,8 +12724,9 @@ def main():
     _ctrl_handler = install_console_close_handler()
     try:
         server.serve_forever()
+        log("HTTP server loop stopped")
     except KeyboardInterrupt:
-        log("bye")
+        log("stopping gateway: Ctrl+C / KeyboardInterrupt")
     finally:
         try:
             server.server_close()

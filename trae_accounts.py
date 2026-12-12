@@ -32,6 +32,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from trae_account_types import ENTERPRISE_UNSUPPORTED_MESSAGE, is_enterprise_account
+
 # ---------------------------------------------------------------------------
 # 双区出口表（.team/PROTOCOL.md 第一节）
 # ---------------------------------------------------------------------------
@@ -111,6 +113,14 @@ class AccountError(Exception):
         self.code = code
         self.status = status
 
+def ensure_personal_account(value):
+    """Keep the optional trae_client fallback independent of protocol imports."""
+    if is_enterprise_account(value):
+        raise AccountError(ENTERPRISE_UNSUPPORTED_MESSAGE,
+                           code="unsupported_enterprise_account", status=400)
+    return value
+
+
 class RefreshSummary(dict):
     """刷新结果：本质是 dict（可 JSON），真假值按「是否真的刷新成功」判定。
 
@@ -131,6 +141,84 @@ class RefreshSummary(dict):
 # ---------------------------------------------------------------------------
 def _now():
     return time.time()
+
+
+def _checkin_timestamp(value):
+    """Parse check-in observations; legacy naive timestamps are server-local."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    try:
+        if isinstance(value, (int, float)) or re.fullmatch(r"\d+(?:\.\d+)?", text):
+            timestamp = float(value)
+            if timestamp > 1e11:
+                timestamp /= 1000.0
+        else:
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            timestamp = datetime.datetime.fromisoformat(text).timestamp()
+        # Validate against platform datetime bounds as well as NaN/Infinity.
+        datetime.datetime.fromtimestamp(timestamp)
+        return timestamp
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _checkin_cache(account):
+    checkin = (getattr(account, "extra", {}) or {}).get("checkin")
+    return checkin if isinstance(checkin, dict) else {}
+
+
+def _checkin_observed_at(checkin):
+    return _checkin_timestamp(checkin.get("observed_at", checkin.get("at")
+                                        or checkin.get("checkin_at")))
+
+
+def _checkin_state(account, now):
+    """Only a non-future observation from the current server-local day counts."""
+    checkin = _checkin_cache(account)
+    observed = _checkin_observed_at(checkin)
+    checked = checkin.get("checked_in") is True
+    day = datetime.date.fromtimestamp(now)
+    today = (checked and observed is not None and observed <= now
+             and datetime.date.fromtimestamp(observed) == day)
+    last = _checkin_timestamp(checkin.get("last_checked_at"))
+    confirmed = [ts for ts in (last, observed if checked else None)
+                 if ts is not None and ts <= now]
+    return {"date": datetime.date.fromtimestamp(max(confirmed)).isoformat()
+                    if confirmed else "", "today": today}
+
+
+def update_checkin_cache(account, result, observed_at, persist=True):
+    """Merge an explicit status observation and retain the last confirmed check-in."""
+    checked = result.get("checked_in")
+    if not isinstance(checked, bool):
+        return
+    with getattr(account, "_lock", None) or contextlib.nullcontext():
+        previous = _checkin_cache(account)
+        previous_at = _checkin_observed_at(previous)
+        now = _now()
+        if previous_at is not None and observed_at < previous_at <= now:
+            return  # A slower request must not overwrite a newer observation.
+        last = _checkin_timestamp(previous.get("last_checked_at"))
+        if previous.get("checked_in") is True and previous_at is not None:
+            if previous_at <= now and (last is None or last > now or previous_at > last):
+                last = previous_at
+        if checked:
+            last = observed_at
+        elif last is not None and last > now:
+            last = None
+        extra = dict(getattr(account, "extra", {}) or {})
+        extra["checkin"] = {
+            "at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(observed_at)),
+            "observed_at": observed_at, "last_checked_at": last,
+            "checked_in": checked, "credits": result.get("credits"),
+            "earned_credit": result.get("earned_credit") or 0,
+        }
+        account.extra = extra
+        save = getattr(account, "save", None)
+        if persist and callable(save):
+            save()
 
 
 def normalize_epoch(value):
@@ -454,6 +542,7 @@ def _scrub_secrets(text, *accounts):
 def get_realm_config(realm):
     """取区域配置（未知值回落 cn）。含旧字段别名，方便过渡期调用方。"""
     key = str(realm or "").strip().lower()
+    ensure_personal_account({"realm": key})
     if key not in REALMS:
         key = DEFAULT_REALM
     cfg = dict(REALMS[key])
@@ -510,6 +599,7 @@ def detect_realm_from_domain(domain):
 def realm_key(realm):
     """把 cn/CN/国内/intl/US/global 归一成 cn|intl；无法判定返回 ''（不猜）。"""
     raw = str(realm or "").strip().lower()
+    ensure_personal_account({"realm": raw})
     if raw in ("cn", "china", "zh", "国内", "国内版"):
         return "cn"
     if raw in ("intl", "us", "global", "sg", "国际", "国际版"):
@@ -637,6 +727,7 @@ def normalize_refresh_result(raw):
         raise AccountError("refresh returned nothing")
     if not isinstance(raw, dict):
         raise AccountError("refresh returned %s" % type(raw).__name__)
+    ensure_personal_account(raw)
     body = raw
     for wrapper in ("Result", "result", "data", "Data"):
         if isinstance(body.get(wrapper), dict):
@@ -667,6 +758,7 @@ def normalize_refresh_result(raw):
 
 def _fallback_refresh(account, timeout=30):
     """trae_client 不可用时的内建 ExchangeToken 兜底（轮换式）。"""
+    ensure_personal_account(account)
     _note_fallback("trae_client 不可导入（%s），刷新使用内建 ExchangeToken 兜底"
                    % (_CLIENT_ERROR or "unknown"))
     cfg = get_realm_config(account.realm)
@@ -717,6 +809,7 @@ def _refresh_with_token(refresh_token, realm, client=None, uid=""):
 
     区域必须由调用方显式给出（refreshToken 不携带区域信息）。
     """
+    ensure_personal_account(refresh_token)
     realm = realm_key(realm)
     if not realm:
         raise AccountError("请显式指定 realm（cn 或 intl）：refreshToken 不携带区域信息")
@@ -753,6 +846,7 @@ def _refresh_with_token(refresh_token, realm, client=None, uid=""):
 
 def _call_client_refresh(account, client=None):
     """委托 trae_client.refresh_account；返回归一后的结果 dict。"""
+    ensure_personal_account(account)
     client = client or _load_client()
     if client is None:
         return normalize_refresh_result(_fallback_refresh(account))
@@ -1020,6 +1114,7 @@ class Account(object):
 
     def __init__(self, data=None, path=None, directory=None):
         data = data if isinstance(data, dict) else {}
+        ensure_personal_account(data)
         profile = data.get("account") if isinstance(data.get("account"), dict) else {}
         user_region = data.get("user_region") or data.get("userRegion") or {}
         if not isinstance(user_region, dict):
@@ -1056,6 +1151,8 @@ class Account(object):
         self.account = dict(profile)
 
         self.enabled = _truthy(data.get("enabled"), True)
+        self.checkin_when_disabled = _truthy(_first_present(
+            data, "checkin_when_disabled", "checkinWhenDisabled"))
         disabled = data.get("disabled_models", data.get("disabledModels"))
         self.disabled_models = [str(m) for m in (disabled or []) if str(m).strip()]
         try:
@@ -1112,6 +1209,7 @@ class Account(object):
             "user_region": self.user_region,
             "account": self.account,
             "enabled": bool(self.enabled),
+            "checkin_when_disabled": bool(self.checkin_when_disabled),
             "disabled_models": list(self.disabled_models),
             "weight": self.weight,
             "proxy": self.proxy_own,
@@ -1363,6 +1461,7 @@ class Account(object):
 
     def save(self, directory=None):
         """原子落盘（tmp -> fsync -> 0600 -> os.replace）。"""
+        ensure_personal_account(self)
         target_dir = directory or self.directory or accounts_dir()
         if not self.uid:
             raise AccountError("cannot save account without uid")
@@ -1448,6 +1547,8 @@ class Account(object):
         ensure_fresh() 触发刷新（避免在选号循环里打网络）。
         """
         now = now or _now()
+        if is_enterprise_account(self):
+            return False
         if not self.enabled or not self.token:
             return False
         if self.model_disabled(model):
@@ -1537,6 +1638,8 @@ class Account(object):
         无 refresh_token / 无 expires_at 一律视为「不需要刷新」——避免没有
         过期信息的账号被反复打 ExchangeToken（轮换式令牌，成本高）。
         """
+        if is_enterprise_account(self):
+            return False
         if not self.refresh_token or not self.expired_at:
             return False
         return self.expired_at <= (now or _now()) + max(0.0, float(ahead))
@@ -1553,6 +1656,8 @@ class Account(object):
 
     def apply_refresh_result(self, result):
         """把归一后的刷新结果写回对象并原子落盘；失败不落盘。"""
+        ensure_personal_account(self)
+        ensure_personal_account(result)
         token = str(result.get("token") or "")
         if not token:
             raise AccountError("refresh result has no token")
@@ -1589,6 +1694,7 @@ class Account(object):
         force=False 且 token 尚未进入刷新窗口时直接返回 skipped。
         返回脱敏摘要；任何失败都不触碰已有文件。
         """
+        ensure_personal_account(self)
         with self._lock:
             now = _now()
             if not self.refresh_token:
@@ -1720,7 +1826,7 @@ class Account(object):
         remain = max(0, limit - consumed)
         if isinstance(remain, float):
             remain = round(remain, 2)
-        checkin = (getattr(account, "extra", {}) or {}).get("checkin") or {}
+        checkin = _checkin_cache(account)
         try:
             credits = int(checkin.get("credits") or 0)
         except (TypeError, ValueError):
@@ -1740,8 +1846,8 @@ class Account(object):
         next_pack = upcoming[0] if upcoming else None
         return {
             "checkin": credits,
-            "checkin_at": checkin.get("at") or "",
-            "checked_in": bool(checkin.get("checked_in")),
+            "checkin_at": checkin.get("at") or checkin.get("checkin_at") or "",
+            "checked_in": checkin.get("checked_in") is True,
             "checked_in_today": checked_in_today,
             "last_checkin_date": last_checkin_date,
             "plan": credit_plan_name(pack_views, str(pack.get("display_desc") or "")),
@@ -1782,10 +1888,11 @@ class Account(object):
         return "ok"
 
     def public(self, now=None):
-        now = now or _now()
+        now = _now() if now is None else now
         token_info = redact_token(self.token)
         refresh_info = redact_token(self.refresh_token)
         profile = self.account or {}
+        checkin_state = _checkin_state(self, now)
         return {
             # uid 只露后 4 位；uidHash 供接口定位，不可逆
             "uid": mask_uid(self.uid),
@@ -1798,6 +1905,7 @@ class Account(object):
             "proxyConfigured": bool(self.proxy),
             "proxySource": self.proxy_source,
             "enabled": bool(self.enabled),
+            "checkinWhenDisabled": bool(self.checkin_when_disabled),
             "status": self.status(now=now),
             "weight": self.weight,
             "disabledModels": list(self.disabled_models),
@@ -1835,6 +1943,8 @@ class Account(object):
             "usage": self.usage,
             "entitlement": self.entitlement,
             "credits": self._credit_view(self),
+            "checkedInToday": checkin_state["today"],
+            "lastCheckinDate": checkin_state["date"],
             "intlQuota": (self.extra or {}).get("intl_quota"),
             "intlQuotaState": self._intl_quota_state(
                 (self.extra or {}).get("intl_quota")),
@@ -1848,6 +1958,8 @@ class Account(object):
         """从桌面结构（PROTOCOL 第三节）构造 Account。"""
         if not isinstance(row, dict):
             raise ValueError("desktop row is not an object")
+        ensure_personal_account(row)
+        ensure_personal_account({"realm": realm})
         data = dict(row)
         if realm:
             data["realm"] = realm
@@ -2089,13 +2201,14 @@ class AccountPool(object):
         for account in self.by_realm(realm):
             if account.ready():
                 return self._apply_egress(account)
-        accounts = self.by_realm(realm)
+        accounts = [a for a in self.by_realm(realm) if not is_enterprise_account(a)]
         return self._apply_egress(accounts[0]) if accounts else None
 
     # -- 增删改 ----------------------------------------------------------
     def add(self, account):
         if not isinstance(account, Account):
             raise TypeError("add() expects Account")
+        ensure_personal_account(account)
         with self._lock:
             existing = self.get(account.uid)
             if existing is not None:
@@ -2412,6 +2525,8 @@ class AccountPool(object):
         换出来的 refreshToken 已轮换，必须立即落盘 —— 落盘失败等于该令牌作废。
         返回脱敏视图 + uidSynthetic（uid 由令牌摘要推导时为 True）。
         """
+        ensure_personal_account(refresh_token)
+        ensure_personal_account({"realm": realm})
         token_in = str(refresh_token or "").strip().strip('"').strip("'")
         if token_in.lower().startswith("bearer "):
             token_in = token_in[7:].strip()
@@ -2431,8 +2546,11 @@ class AccountPool(object):
                          or (a.extra or {}).get("refreshTokenOrigin") == seed),
                         None)
             if same is not None:
+                ensure_personal_account(same)
                 explicit_uid = same.uid
 
+        if explicit_uid:
+            ensure_personal_account(self.get(explicit_uid))
         result = _refresh_with_token(token_in, realm_key_value, client=client,
                                      uid=explicit_uid)
         derived_uid = ""
@@ -2570,6 +2688,8 @@ class AccountPool(object):
         返回 Account 对象（/accounts/import/pat 直接 .uid / .public()）。
         失败抛 AccountError，消息里带原因（realm 缺失 / 令牌为空 / 上游拒绝）。
         """
+        ensure_personal_account(pat)
+        ensure_personal_account({"realm": realm})
         token_in = str(pat or "").strip().strip('"').strip("'")
         if token_in.lower().startswith("bearer "):
             token_in = token_in[7:].strip()
@@ -2951,6 +3071,8 @@ def normalise_import_row(row, realm=None):
     """导入行 -> Account 构造用 dict（白名单，运行期状态一律重置）。"""
     if not isinstance(row, dict):
         raise ValueError("账号行不是对象")
+    ensure_personal_account(row)
+    ensure_personal_account({"realm": realm})
     token = str(_first_present(row, "token", "accessToken", "access_token",
                                default="") or "").strip()
     if not token:
