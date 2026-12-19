@@ -30,12 +30,16 @@ class SoloStreamUsage(unittest.TestCase):
                 with self.subTest(path=path, model=model):
                     status, body = self.http.post(path, model)
                     self.assertEqual(status, 200, body)
-                    delta, finish, usage = self.wire(path, model)
+                    frames = self.wire(path, model)
                     self.http.assert_request(key, group)
+                    # Incremental streaming may emit any number of delta frames;
+                    # the contract is the tail: finish chunk, then usage chunk.
+                    usage, finish, delta = frames[-1], frames[-2], frames[0]
                     self.assertEqual(usage["choices"], [])
                     self.assertEqual(usage["usage"], fixture.USAGE)
                     self.assertEqual(usage["usage"], json.loads(body)["usage"])
                     self.assertEqual(finish["choices"][0]["finish_reason"], "stop")
+                    self.assertNotIn("usage", finish)
                     for field in ("id", "object", "model", "created"):
                         self.assertEqual(delta[field], finish[field])
                         self.assertEqual(finish[field], usage[field])
@@ -57,6 +61,44 @@ class SoloStreamUsage(unittest.TestCase):
         usage = self.wire("/v1/chat/completions", "Seed-Code")[-1]
         self.assertEqual(usage["choices"], [])
         self.assertEqual(usage["usage"], {key: 0 for key in fixture.USAGE})
+
+    def test_cache_counts_distinguish_unknown_zero_and_hits(self):
+        for cache, expected in (({}, None),
+                                ({"cache_read_input_tokens": None}, None),
+                                ({"cache_read_input_tokens": "invalid"}, None),
+                                ({"cached_tokens": -1}, None),
+                                ({"prompt_cache_hit_tokens": 0}, 0),
+                                ({"cache_read_input_tokens": "2"}, 2),
+                                ({"prompt_tokens_details": {"cached_tokens": 2}}, 2),
+                                ({"completion_tokens_details": {"cached_tokens": 5}}, None)):
+            with self.subTest(cache=cache):
+                self.http.frames = fixture.solo_frames({
+                    "response": "fixture", "finish_reason": "stop", **fixture.USAGE, **cache,
+                }) + b"data:[DONE]\n"
+                usage = self.wire("/v1/agent/chat", "Seed-Code")[-1]["usage"]
+                fields, meta = P.usage_fields(P.record_usage.call_args.args[1])
+                self.assertFalse(meta["usage_missing"])
+                self.assertEqual(meta["cached_reported"], expected is not None)
+                self.assertEqual(fields["cached_tokens"], expected or 0)
+                self.assertEqual(usage.get("prompt_tokens_details"),
+                                 None if expected is None else {"cached_tokens": expected})
+                status, body = self.http.post("/v1/chat/completions", "Seed-Code")
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)["usage"], usage)
+
+    def test_responses_forward_cache_count_in_a_separate_provider_frame(self):
+        self.http.frames = fixture.solo_frames(
+            {"response": "fixture", "finish_reason": "stop", **fixture.USAGE},
+            {"cache_read_input_tokens": 2}) + b"data:[DONE]\n"
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                status, body = self.http.post("/v1/responses", "GLM-5.3", stream=stream, input="hi")
+                self.assertEqual(status, 200, body)
+                response = (fixture.response_events(body)[-1]["response"] if stream else json.loads(body))
+                self.assertEqual(response["usage"]["input_tokens_details"], {"cached_tokens": 2})
+                fields, meta = P.usage_fields(P.record_usage.call_args.args[1])
+                self.assertTrue(meta["cached_reported"])
+                self.assertEqual(fields["cached_tokens"], 2)
 
     def test_no_usage_objects_do_not_emit_a_tail(self):
         result = {"content": "fixture", "finish_reason": "stop", "tool_calls": []}
